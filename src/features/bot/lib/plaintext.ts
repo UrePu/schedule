@@ -19,9 +19,11 @@
  * ★ **동일 응답 연속 전송 방어가 서버에 있는 이유**: 여러 런너가 "직전과 같은 내용"의
  *   연속 전송을 도배로 보고 막는다. 런너 설정으로 끌 수도 있지만, **서버 쪽 방어를
  *   기본으로 둬야 런너가 바뀌어도 안전하다.** `differentiate()` 가 그 자리다.
+ *   그 방어는 **눈에 보이지 않는다**(2026-12-02) — 시각을 덧붙이던 것을 폭 0 공백 하나로
+ *   바꿨다(`INVISIBLE_MARK`). 봇 답장에 시각이 찍히는 것은 이제 내용이 시각일 때뿐이다.
  */
 
-import { formatKst } from "@/lib/time/week";
+import { KST_OFFSET_MS } from "@/lib/time/week";
 
 /** 한 말풍선 예산. 넘으면 잘라내고 뒤를 `…` 로 접는다. */
 export const REPLY_CHAR_BUDGET = 350;
@@ -175,10 +177,10 @@ export function longLines(
  *   ⚠️ 이 함수를 쓴 답장은 **`long: true` 를 함께 켜야 한다.** 끄면 첫 풍선이 라우트에서
  *      350자로 다시 잘린다(`longLines` 주석의 그 함정과 같은 자리).
  *
- * ★ 첫 풍선에서 `DIFFERENTIATE_MARGIN` 만큼을 **비워 둔다.** 같은 답장을 60초 안에 두 번
- *   치면 `differentiate()` 가 끝에 `· 21:04` 를 붙이고 그 상태로 예산을 다시 적용한다.
- *   꽉 채워 두면 그 한 조각 때문에 맨 끝 줄이 잘린다(2026-09-07 에 `!숙제` 에서 실제로
- *   일어난 일이다).
+ * ★ 첫 풍선에서 `DIFFERENTIATE_MARGIN` 만큼을 **비워 둔다.** 같은 답장을 연달아 치면
+ *   `differentiate()` 가 맨 앞에 보이지 않는 표지 한 글자를 붙인다. 2026-12-02 전에는 그것이
+ *   끝의 `\n· 21:04`(8자 · 1줄)였고 예산 안에서 셌기 때문에, 꽉 채워 둔 풍선은 그 한 조각
+ *   때문에 맨 끝 줄이 잘렸다(2026-09-07 에 `!숙제` 에서 실제로 일어난 일이다).
  */
 export interface PackedBubbles {
   /** 첫 말풍선. `CommandOutcome.reply` 로 그대로 넘긴다. */
@@ -187,8 +189,19 @@ export interface PackedBubbles {
   readonly extra: readonly string[];
 }
 
-/** `differentiate()` 가 붙일 수 있는 `\n· HH:mm` 의 자리. */
-const DIFFERENTIATE_MARGIN: ReplyBudget = { chars: 8, lines: 1 };
+/**
+ * `differentiate()` 가 붙일 수 있는 표지(`INVISIBLE_MARK`)의 자리 — **1자 · 0줄**(2026-12-02 전에는
+ * `\n· HH:mm` 의 8자 · 1줄).
+ *
+ * ★ 표지는 **예산 밖으로** 센다(`withInvisibleMarks`). 그래서 이 자리가 없어도 맨 끝 줄은 잘리지
+ *   않는다. 이 1자가 하는 일은 하나뿐이다 — **`packBubbles` 의 첫 풍선**이 직전을 아는 평소 경로에서
+ *   표지 1개까지 포함해 `LONG_REPLY_BUDGET`(1,200자) 안으로 나가게 한다.
+ * ⚠️ 그 밖의 답장은 **보낸 문자열이 예산보다 길 수 있다.** `longLines` 답장은 1,201자, 기본 예산
+ *    답장은 351자로 나갈 수 있고, 직전 답장을 모르는 경로(`marksWhenPreviousUnknown`)는 표지가
+ *    2~30개라 첫 풍선까지 예산 + 30자로 나갈 수 있다. 1,200 · 350 은 **보이는 글자의 상한**이지
+ *    보낸 문자열 길이의 상한이 아니다. 어느 경우도 보이는 글자는 잘리지 않는다.
+ */
+const DIFFERENTIATE_MARGIN: ReplyBudget = { chars: 1, lines: 0 };
 
 /** `null` 줄을 걷어낸 고정 줄들. */
 function compactLines(
@@ -292,10 +305,88 @@ export function clipList(
 }
 
 /**
- * **직전과 똑같은 답장이 되지 않게** 끝에 시각 조각을 붙인다.
+ * **보이지 않는 도배 방지 표지** — 폭 0 공백(U+200B) 한 글자 (2026-12-02).
  *
- * 런너의 도배 방지에 막히면 사용자 눈에는 "봇이 죽었다"로 보인다. 붙이는 것은 시각
- * 한 조각(`· 21:04`)뿐이라 내용이 바뀌지 않고, 붙일 필요가 없으면 원문 그대로 둔다.
+ * 발주 지시: *"시간 찍어주는거는 다 없애 봇에서"*. 예전에는 직전과 같은 답장 끝에 `· 21:04` 를
+ * 덧붙여 문자열을 갈랐다. **방어는 그대로 두고 보이는 모양만 없앤 것**이 이 글자다 — 문자열은
+ * 달라지지만 사람 눈에는 같은 답장이다.
+ *
+ * ★ **맨 앞에 붙인다. 뒤가 아니다.** `!환산` · `!숙제` 처럼 URL 한 줄뿐인 답장이 있다. 안드로이드
+ *   Linkify 의 웹 주소 패턴은 IRI 문자 범위(U+00A0–U+D7FF)를 주소 글자로 받는데 U+200B 가 그 안에
+ *   있어서, 뒤에 붙이면 **주소 끝에 들러붙어** 링크가 다른 주소가 된다. 앞에 두면 매칭이 스킴
+ *   (`https://`)에서 시작하므로 주소는 그대로다.
+ * ★ `toPlaintext` 는 이 글자를 지우지도 공백으로 접지도 않는다 — JS 의 `\s` 와 `trim` 은 U+200B 를
+ *   공백으로 보지 않는다(서식 문자 Cf 다). 런너도 `reply` 를 손대지 않고 그대로 찍는다
+ *   (`scripts/OpenchatbotR.js` `handleMessage`).
+ */
+export const INVISIBLE_MARK = "\u200b";
+
+/**
+ * 평문 규칙을 통과시킨 `reply` 맨 앞에 표지 `count` 개를 붙인다. `count` 가 1 이상의 정수가 아니면
+ * (`NaN` · 소수 · 0 · 음수) **1개**로 떨어진다 — 표지가 0개가 되면 도배 방지가 조용히 꺼진다.
+ *
+ * ★ **표지는 예산에 세지 않는다.** 예산은 사람이 읽는 길이를 위한 것이고(위 표 — 카톡의 '전체보기'
+ *   접힘) 표지는 보이지 않는다. 그래서 예산은 `reply` 에만 걸고 표지는 그 **바깥 앞**에 붙인다 —
+ *   이미 예산 끝까지 찬 답장에 붙여도 맨 끝이 한 글자도 더 잘리지 않는다.
+ * ⚠️ **표지가 붙은 문자열을 `toPlaintext` 에 다시 넣지 말 것.** 350자 답장에 표지가 붙으면 351자가
+ *    되고, 같은 예산으로 다시 통과시키면 맨 끝이 `…` 로 잘린다(그리고 표지 하나 몫만큼 보이는 글자가
+ *    줄어든다). 이 함수의 결과는 **보내기 직전의 마지막 단계**다.
+ */
+export function withInvisibleMarks(
+  reply: string,
+  count: number,
+  budget: ReplyBudget = DEFAULT_REPLY_BUDGET,
+): string {
+  const safeCount = Number.isInteger(count) && count >= 1 ? count : 1;
+  return `${INVISIBLE_MARK.repeat(safeCount)}${toPlaintext(reply, budget)}`;
+}
+
+/** 직전을 모를 때의 최소 표지 수. `differentiate` 가 쓰는 0 · 1 바로 위다. */
+const UNKNOWN_PREVIOUS_MIN_MARKS = 2;
+
+/** 직전을 모를 때 표지 수가 도는 주기(초). 최대 표지 수는 `2 + 28 = 30`. */
+const UNKNOWN_PREVIOUS_MARK_CYCLE = 29;
+
+/**
+ * 직전 답장을 **모를 때** 붙이는 표지 수 — `2 + (KST 하루 중 정수초 % 29)`, 즉 **2~30개**.
+ *
+ * "모른다" = 이 발신자의 바로 앞 명령 행이 아직 마감 전이다(`ClaimedCommand.previousReplyKnown`).
+ * 앞 명령이 멈췄거나, 로그 마감이 실패했거나, 마감이 `after()` 로 넘어간 사이에 다시 친 경우다.
+ * 그때 손에 든 digest 는 **두 개 이상 전** 답장의 것이라 `differentiate` 로 가르면 방금 나간
+ * 답장과 같은 문자열을 다시 보낼 수 있다. 그래서 직전과 같은지 보지 않고 **언제나** 표지를 붙인다.
+ *
+ * ★ **2부터 센다 — `differentiate` 의 0개 · 1개와 겹치지 않게.** 1부터 세면 29~30번에 한 번 1개가
+ *   되고, 그 순간 직전을 아는 경로가 보낸 `표지 1개 + R` 과 같은 문자열이 된다(교차 검증 재현:
+ *   핸들러 오류 → 타임아웃(직전 앎) → 4초 뒤 다시 실패(직전 모름)에서 둘째와 셋째가 같았다).
+ * ★ **초마다 개수가 달라서** 몇 초 간격의 재입력은 서로 다른 문자열이 된다. 장애 중 사람은 몇 초
+ *   간격으로 다시 친다.
+ * ⚠️ 충돌 조건은 "**KST 정수초를 29로 나눈 나머지가 같다**"이다. 정수초 차이가 29의 배수면 겹치고,
+ *    실제 간격으로는 28~30초 · 57~59초 … 사이 어딘가다(예: 12:00:00.900 과 12:00:29.100 — 28.2초
+ *    간격이지만 정수초 차이가 29). 이 충돌은 수용한다. 예전의 `· HH:mm:ss` 는 겹치지 않았지만 방에
+ *    시각이 찍혔다(발주 지시 2026-12-02: *"시간 찍어주는거는 다 없애 봇에서"*).
+ */
+export function marksWhenPreviousUnknown(now: Date): number {
+  const kstSecondOfDay = Math.floor((now.getTime() + KST_OFFSET_MS) / 1000) % 86_400;
+  return UNKNOWN_PREVIOUS_MIN_MARKS + (kstSecondOfDay % UNKNOWN_PREVIOUS_MARK_CYCLE);
+}
+
+/**
+ * **직전과 똑같은 답장이 되지 않게** 맨 앞에 보이지 않는 표지(`INVISIBLE_MARK`) 하나를 붙인다.
+ *
+ * 런너의 도배 방지에 막히면 사용자 눈에는 "봇이 죽었다"로 보인다(`server/command-log.ts`
+ * `RECENT_SCAN_ROWS` 실측 — `!결정석` · `!숙제` 연속 입력 32건). 붙이는 것이 폭 0 공백 한 글자라
+ * **보이는 내용은 한 글자도 바뀌지 않고**, 붙일 필요가 없으면 원문 그대로 둔다.
+ *
+ * ★ **번갈아 나간다 — 직전 답장을 알 때만 이 함수를 쓴다.** 라우트는 *실제로 보낸* 답장의 digest 를
+ *   남기고(`api/bot/command/route.ts` 로그 마감) 다음 명령이 그것을 `previousDigest` 로 읽는다. 그래서
+ *   같은 답 R 이 이어지면 R → `\u200bR` → R → `\u200bR` … 이 되어 **매번 직전과 다르다.** 표지가
+ *   쌓이지 않으므로 몇 번을 쳐도 붙는 것은 언제나 한 글자다.
+ *   ⚠️ 이 성질은 `previousDigest` 가 **바로 앞** 답장의 것일 때만 참이다. 앞 행이 마감 전이면
+ *      (`ClaimedCommand.previousReplyKnown === false`) digest 가 두 개 전 답장의 것이라 같은 문자열이
+ *      연달아 나갈 수 있다 — 그때 라우트는 이 함수 대신 `marksWhenPreviousUnknown` 의 표지 2~30개를 쓴다.
+ * ★ **표지는 예산 밖이다**(`withInvisibleMarks`). 2026-12-02 전의 `\n· HH:mm` 은 예산 **안**에서
+ *   셌고, 그래서 이미 `…` 로 잘린 답장(350자 또는 20줄)에서는 꼬리가 통째로 다시 잘려 나가
+ *   **원문과 똑같은 문자열**이 됐다 — 도배 방지가 하필 가장 긴 답장에서만 아무 일도 하지 않았다.
  *
  * ⚠️ **예산을 인자로 받는다(2026-09-07).** 위 `longLines` 주석이 *"둘 중 하나만 하면 도로
  *    잘린다"* 고 경고하는 함정이 **바로 이 함수였다.** 라우트가 `LONG_REPLY_BUDGET` 으로
@@ -310,12 +401,11 @@ export function differentiate(
   reply: string,
   previousDigest: string | null,
   digestOf: (value: string) => string,
-  now: Date,
   budget: ReplyBudget = DEFAULT_REPLY_BUDGET,
 ): string {
   if (previousDigest === null) return reply;
   if (digestOf(reply) !== previousDigest) return reply;
-  return toPlaintext(`${reply}\n· ${formatKst(now, "HH:mm")}`, budget);
+  return withInvisibleMarks(reply, 1, budget);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

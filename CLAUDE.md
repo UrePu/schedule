@@ -698,6 +698,16 @@ replies with whatever string we return.
   ⚠️ **`room` is gone from the contract.** See §2.3 for why it had to be.
 - **Replies are KakaoTalk plaintext.** No markdown, no HTML. Use aligned text and emoji; respect
   message length limits; define newline behavior explicitly.
+- **A reply never prints a clock stamp for anti-spam** (owner, 2026-12-02: *"시간 찍어주는거는 다
+  없애 봇에서"*). A reply identical to the previous one is swallowed by the runner/KakaoTalk
+  duplicate filter, so the bot still has to make it different. It does that with **U+200B at the
+  start** of the reply, not the old `\n· HH:mm` (`plaintext.ts` `differentiate` · `withInvisibleMarks`).
+  It goes at the start because a reply that ends in a URL (`!환산` is the URL alone, `!웹` ends with
+  one) would swallow a trailing U+200B into the link. When the previous reply's log row is not
+  finalized yet, its digest is stale, so the mark count is time-based instead (`2 + KST second % 29`)
+  and can never equal the 0- or 1-mark forms. ⚠️ Whether the filter ignores U+200B has not been measured on the phone: if `!결정석`
+  typed twice in a row loses the second reply, this defense is void. Clock times that *are* content
+  (`!일정` run times, reset labels, the share card's `?t=HHmmss` cache-buster) stay.
 - Commands are `!`-prefixed (e.g. `!일정`, `!등록 카룡 21시`, `!결정석`, `!클리어`, `!도움말`).
   Parsing must tolerate Korean boss aliases and loose time formats (`21시` / `21:00` / `오후9시`).
 - **Sender identity**: the room only gives a nickname. It is mutable and not globally unique, and

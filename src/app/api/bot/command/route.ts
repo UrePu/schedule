@@ -23,12 +23,15 @@ import {
   verifyRunnerSignature,
 } from "@/features/bot/server/signature";
 import {
+  DEFAULT_REPLY_BUDGET,
   LONG_REPLY_BUDGET,
   differentiate,
+  marksWhenPreviousUnknown,
   toPlaintext,
+  withInvisibleMarks,
+  type ReplyBudget,
 } from "@/features/bot/lib/plaintext";
 import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
-import { formatKst } from "@/lib/time/week";
 import { DEFAULT_BOT_PLATFORM, type BotCommandResponse } from "@/features/bot/types";
 
 /**
@@ -294,7 +297,13 @@ async function handleSignedCommand(
         "[api/bot/command#POST] 명령 처리 실패:",
         error instanceof Error ? `${error.name}: ${error.message}` : error,
       );
-      reply = commandFailureText(command, claim, now);
+      /*
+        ⚠️ **표지 없는 문구**를 넣는다. 아래 `distinguishFromPrevious` 가 정상 답장과 똑같이 한 번만
+           표지를 붙인다. 여기서 `commandFailureText` 를 부르면 표지가 두 번 붙는다 — 직전 모름이면
+           2~30개가 두 번 쌓여 최대 60개가 되고(교차 검증 e2e 에서 60개 실측), 표지 붙은 문자열이
+           평문 규칙을 다시 통과한다(`withInvisibleMarks` 의 ⚠️).
+      */
+      reply = failureReplyFor(command);
       result = `err:${error instanceof ApiError ? error.kind : "internal"}`;
       statusCode = error instanceof ApiError ? error.status : 500;
     }
@@ -303,18 +312,17 @@ async function handleSignedCommand(
   const finalReply =
     reply === null
       ? null
-      : differentiate(
-          toPlaintext(reply, long ? LONG_REPLY_BUDGET : undefined),
-          claim.previousReplyDigest,
-          replyDigest,
+      : distinguishFromPrevious(
+          reply,
+          claim,
           now,
           /*
-            ⚠️ **같은 예산을 넘겨야 한다**(2026-09-07). 도배 방지 접미사를 붙이는 쪽도
-               평문 규칙을 다시 돌리므로, 여기서 예산을 빼먹으면 바로 윗줄에서 늘려 준
-               것이 그 안에서 도로 잘린다 — 잘리는 자리가 하필 목록 맨 끝 꼬리말이라
+            ⚠️ **같은 예산을 넘겨야 한다**(2026-09-07). 도배 방지 표지를 붙이는 쪽도
+               평문 규칙을 다시 돌리므로, 여기서 예산을 빼먹으면 늘려 준 것이 그 안에서
+               도로 잘린다 — 잘리는 자리가 하필 목록 맨 끝 꼬리말이라
                "왜 어떤 때만 `…외 N건` 이 사라지지?" 로 보였다.
           */
-          long ? LONG_REPLY_BUDGET : undefined,
+          long ? LONG_REPLY_BUDGET : DEFAULT_REPLY_BUDGET,
         );
 
   return { logId: claim.logId, result, statusCode, userId, reply: finalReply, extra };
@@ -371,13 +379,50 @@ function keepAlive(work: Promise<unknown>): void {
 }
 
 /**
+ * 방에 나갈 답장을 **방금 나간 답장과 다른 문자열**로 만든다 — 정상 답장과 오류 답장이 **같은 함수**를
+ * 탄다(2026-12-02 교차 검증). 글자까지 같은 답장은 카톡 도배 방지에 먹혀 침묵이 된다
+ * (`command-log.ts` `RECENT_SCAN_ROWS` 실측). 다르게 만드는 표지는 보이지 않는다(`plaintext.ts`
+ * `INVISIBLE_MARK`).
+ *
+ * ★ **직전 답장을 알면** `differentiate` — 같을 때만 표지 1개, 그래서 0개 · 1개로 번갈아 나간다.
+ * ★ **모르면** 같은지 보지 않고 **언제나** 표지 2~30개(`marksWhenPreviousUnknown`). 모르는 경우:
+ *   · 접수(`claimCommand`)부터 멈추거나 실패해 `claim` 이 없다(오류 답장 경로에서만 생긴다).
+ *   · 앞 명령 행이 아직 마감 전이다 — 앞 명령이 멈췄거나, 로그 마감이 실패했거나, 마감이 `after()` 로
+ *     넘어간 사이에 다시 쳤다. 그때 digest 는 **두 개 이상 전** 답장의 것이다.
+ *   ⚠️ 정상 답장도 두 번째 경우를 만난다. 예전에는 이 분기를 오류 답장만 탔고, 그래서 `정상 → 정상(마감
+ *      실패) → 정상` 이 표지 0 → 1 → 1 로 **연속 같은 문자열**을 냈다(교차 검증 재현). 2026-12-02 전의
+ *      `· HH:mm` 은 분이 바뀌면 저절로 갈라져 이 틈이 드러나지 않았다.
+ * ★ 0 · 1 과 2~30 이 **겹치지 않으므로** 두 분기를 오가도 같은 문자열이 연달아 나가지 않는다. 남는 충돌은
+ *   모르는 분기끼리 KST 정수초 % 29 가 같은 경우와, 상한을 넘긴 앞 명령의 오류 답장이 뒤 명령보다 늦게 나가
+ *   "직전"(가장 늦게 만든 행)이 뒤바뀌는 경우다(HEAD 에도 있던 틈). 둘 다 수용한다.
+ *
+ * `reply` 는 이 함수 안에서 평문 규칙을 한 번 통과한다. 결과는 **다시 `toPlaintext` 에 넣지 않는다**
+ * (`withInvisibleMarks` 의 ⚠️).
+ */
+function distinguishFromPrevious(
+  reply: string,
+  claim: ClaimedCommand | null,
+  now: Date,
+  budget: ReplyBudget,
+): string {
+  const plain = toPlaintext(reply, budget);
+  if (claim === null || !claim.previousReplyKnown) {
+    return withInvisibleMarks(plain, marksWhenPreviousUnknown(now), budget);
+  }
+  return differentiate(plain, claim.previousReplyDigest, replyDigest, budget);
+}
+
+/**
  * 오류 답장. **언제나 200** 이다 — 런너는 200 일 때만 `reply` 를 방에 찍고 그 밖에는 침묵한다
  * (`scripts/OpenchatbotR.js` `postCommand`).
  *
- * ★ **직전 답장을 모르면 언제나 시각을 붙인다.** 글자까지 같은 답장은 카톡 도배 방지에 먹혀 침묵이 된다
- *   (`command-log.ts` `RECENT_SCAN_ROWS` 실측). 장애 중 접수부터 멈추면 digest 를 못 읽고, 접수가 돼도 앞
- *   명령이 마감 전이면 digest 가 더 오래된 답장의 것이다. 사람은 그 사이 몇 초 간격으로 다시 치므로
- *   `differentiate` 의 분 단위로는 겹쳐서 초까지 적는다.
+ * ★ 직전과 다르게 만드는 일은 정상 답장과 같은 `distinguishFromPrevious` 가 한다. 오류 답장은 장애 중에
+ *   나가므로 "직전을 모르는" 분기를 특히 자주 탄다 — 접수부터 멈추면 `claim` 이 없고, 사람은 그 사이
+ *   몇 초 간격으로 다시 친다. 표지 수가 초마다 달라서 그 재입력들이 서로 다른 문자열이 된다.
+ *   2026-12-02 전에는 그 자리가 보이는 `· HH:mm:ss` 였다(발주 지시: *"시간 찍어주는거는 다 없애 봇에서"*).
+ * ⚠️ **결과가 곧 보낼 문자열이다.** 접수 실패 · 상한 초과처럼 `handleSignedCommand` 밖에서 답할 때만 쓴다.
+ *    그 안의 5xx 는 표지 없는 `failureReplyFor` 를 넣고 마지막 `distinguishFromPrevious` 에 맡긴다 —
+ *    여기 결과를 거기 다시 넣으면 표지가 두 번 붙는다.
  */
 function commandFailureText(
   command: ParsedCommand,
@@ -386,15 +431,7 @@ function commandFailureText(
 ): string | null {
   const text = failureReplyFor(command);
   if (text === null) return null;
-  if (claim === null || !claim.previousReplyKnown) {
-    return toPlaintext(`${text}\n· ${formatKst(now, "HH:mm:ss")}`);
-  }
-  return differentiate(
-    toPlaintext(text),
-    claim.previousReplyDigest,
-    replyDigest,
-    now,
-  );
+  return distinguishFromPrevious(text, claim, now, DEFAULT_REPLY_BUDGET);
 }
 
 /** 응답도 캐시하지 않는다(`jsonOk` 가 `no-store` 를 건다). */
