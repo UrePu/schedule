@@ -716,7 +716,13 @@ replies with whatever string we return.
   cut at every `vs`, case-insensitive, nothing cleverer — owner: *"복잡하게 하지말고 그냥 vs기준으로 앞 뒤"*).
   It prepends `!vs `, never a bare `!`, so `숙제 vs 보스` cannot run `!숙제`. The cost was accepted:
   ordinary chat like `한국 vs 일본 봤어?` gets a 🎲 reply and is logged on our server. This lives in
-  the runner, so it takes effect only after the script is re-pasted on the phone.
+  the runner, so a runner change takes effect only once the device script is replaced and recompiled.
+- **The runner currently runs on LDPlayer on the owner's PC** (owner, 2026-12-02: *"ldplayer 스크립트는 니가알아서
+  바꿀수있잖아"*) — update it yourself, do not ask the owner to paste it. `C:\LDPlayer\LDPlayer9\adb.exe`,
+  device `emulator-5554`, file `/sdcard/msgbot/Bots/OpenchatbotR/OpenchatbotR.js`. The device copy differs from
+  the repo only by the filled-in `RUNNER_TOKEN`: pull it, carry that one value into the new repo file **without
+  printing it**, push, then press the bot's compile (↻) button in 메신저봇R and read `log.json` for the self-test.
+  The app's debug room (💬) exercises the real Rhino path without KakaoTalk.
 - **Sender identity**: the room only gives a nickname. It is mutable and not globally unique, and
   since 2026-09-28 it is nonetheless **the whole key** — a nickname maps to one account, everywhere.
   Users still link by issuing a 6-digit code on the web and typing `!연결 <코드>`.
