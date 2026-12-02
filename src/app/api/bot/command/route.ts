@@ -15,6 +15,7 @@ import {
   isAnsweredCommand,
   parseIncoming,
   runCommand,
+  vsPickReply,
 } from "@/features/bot/server/commands";
 import {
   canonicalize,
@@ -62,7 +63,8 @@ import { DEFAULT_BOT_PLATFORM, type BotCommandResponse } from "@/features/bot/ty
  * ─────────────────────────────────────────────────────────────────────────────
  *   1. 본문 형식        → 400
  *   2. 타임스탬프·서명  → 401
- *   3. `!` 접두어 확인  → 아니면 **기록 없이** 200 `{reply:null}` (프라이버시 §R5)
+ *   3. `!` 접두어 확인  → 아니면 **기록 없이** 200 `{reply:null}` (프라이버시 §R5 — `vs` 가 든 대화는
+ *                         런너가 `!vs …` 로 바꿔 보내므로 여기를 통과한다)
  *   4. nonce 획득       → 409 (같은 nonce 재사용 = 리플레이)
  *   5. 레이트리밋       → 429 (발신자 6/분)
  *   6. 명령 처리 → 7. 로그 마감 → 200
@@ -93,6 +95,8 @@ export const maxDuration = 60;
  *
  * ★ 평소 침묵하는 **미인식 입력은 오류 답장도 없다**(`failureReplyFor`). 장애 때 방 전체 잡담에
  *   답하는 것이 더 큰 사고다.
+ * ★ 같은 이유로 **`!vs` 는 오류 답장 대신 평소 뽑기 답**을 낸다(`failureReplyFor`) — 런너가 `!` 없는 vs 잡담도
+ *   넘기기 때문이다.
  * ★ **쓰는 중인 것은 끊지 않고, 아직 안 쓴 것은 쓰지 않는다.** 핸들러는 `after()` 로 끝까지 돌게 두고
  *   답장만 먼저 보낸다. 늦게 끝난 결과는 로그에만 남는다. 다만 오류 답장이 나간 뒤에는 시작 전
  *   핸들러를 시작하지 않고, 쓰기 함수도 부르지 않는다(`CommandContext.replyAbandoned`).
@@ -191,8 +195,16 @@ interface CommandProgress {
 /**
  * 실패할 때 방에 보낼 문구. 평소 답이 없는 미인식 입력은 `null` — 평소와 같은 침묵이다.
  * 기준은 `features/bot/lib/command-failure.ts` 머리말.
+ *
+ * ★ **`!vs` 는 오류 문구 대신 평소 뽑기 답을 낸다**(2026-12-02). 런너가 `!` 없는 일반 대화(`한국 vs 일본 봤어?`)도
+ *   `!vs <원문>` 으로 넘기므로(`scripts/OpenchatbotR.js` `vsPickCommand`), 장애 때 오류 문구를 내면 그런 잡담마다
+ *   `⚠️` 가 뜬다. 뽑기는 DB 가 필요 없어 장애 중에도 평소와 같은 답을 낼 수 있다 — `vsPickReply` 는 정상 경로
+ *   (`handleVsPick`)와 **같은 함수**이고 DB · `await` 를 타지 않는다.
+ *   여기 결과는 다른 장애 답장과 똑같이 표지 없는 평문이다. 도배 방지 표지는 부르는 쪽이 붙인다 — 5xx 는
+ *   `handleSignedCommand` 끝의 `distinguishFromPrevious`, 접수 실패 · 상한 초과는 `commandFailureText`.
  */
 function failureReplyFor(command: ParsedCommand): string | null {
+  if (command.name === "vs") return vsPickReply(command.rest).reply;
   return isAnsweredCommand(command.name) ? commandFailureReply(command.name) : null;
 }
 

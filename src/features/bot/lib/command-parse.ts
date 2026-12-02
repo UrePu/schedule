@@ -63,7 +63,8 @@ const PERCENT_COMMAND_NAME = "%";
 
 /**
  * `!` 로 시작하지 않으면 `null`. 그 경우 서버는 아무 기록도 남기지 않고 침묵한다
- * (프라이버시 §R5 — 일반 대화는 우리 저장소에 도달하지 않는다).
+ * (프라이버시 §R5 — 일반 대화는 우리 저장소에 도달하지 않는다. 단 `vs` 가 든 한 줄은 런너가 `!vs …` 로
+ * 바꿔 보내므로 명령으로 저장된다 — `scripts/OpenchatbotR.js` `normalizeCommand`, 2026-12-02 소유자 수용).
  */
 export function parseCommand(message: string): ParsedCommand | null {
   const raw = message.replace(/\s+/g, " ").trim();

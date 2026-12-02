@@ -710,6 +710,13 @@ replies with whatever string we return.
   (`!일정` run times, reset labels, the share card's `?t=HHmmss` cache-buster) stay.
 - Commands are `!`-prefixed (e.g. `!일정`, `!등록 카룡 21시`, `!결정석`, `!클리어`, `!도움말`).
   Parsing must tolerate Korean boss aliases and loose time formats (`21시` / `21:00` / `오후9시`).
+  ⚠️ **One exception: the `vs` picker needs no `!`** (owner, 2026-12-02: *"그냥 아무 맥락없이 1vs2vs3
+  해도 나오게하라는건데"*). The runner forwards a plain line as `"!vs " + line` when it is one line,
+  ≤100 chars, has no `://`, and splits into ≥2 candidates under the server's rule (`lib/domain/vs-pick.ts`:
+  cut at every `vs`, case-insensitive, nothing cleverer — owner: *"복잡하게 하지말고 그냥 vs기준으로 앞 뒤"*).
+  It prepends `!vs `, never a bare `!`, so `숙제 vs 보스` cannot run `!숙제`. The cost was accepted:
+  ordinary chat like `한국 vs 일본 봤어?` gets a 🎲 reply and is logged on our server. This lives in
+  the runner, so it takes effect only after the script is re-pasted on the phone.
 - **Sender identity**: the room only gives a nickname. It is mutable and not globally unique, and
   since 2026-09-28 it is nonetheless **the whole key** — a nickname maps to one account, everywhere.
   Users still link by issuing a 6-digit code on the web and typing `!연결 <코드>`.

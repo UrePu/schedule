@@ -1831,6 +1831,8 @@ SECURITY DEFINER, `set search_path = public, pg_temp`. **실행 권한은 servic
 
 `(channel_id, nonce)` **UK**(리플레이 방지) + `command text check (command like '!%')`.
 ⚠️ 프라이버시: **`!` 로 시작하는 명령 원문만** 저장한다. 일반 대화는 서버에 도달하지도, 저장되지도 않는다.
+**예외(2026-12-02, 소유자 수용):** `vs` 가 든 한 줄 대화는 런너가 `!vs <원문>` 으로 바꿔 보내므로 이 테이블에 명령으로
+남는다. 보존 기한이 없어 그런 대화 원문이 기한 없이 쌓인다 — `research-KAKAO-BOT.md` §2.8.3.
 
 ### 7) 뷰 — `20260817090700_views.sql`
 

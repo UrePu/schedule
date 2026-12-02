@@ -76,7 +76,10 @@ export interface BotCommandRequest {
     /** 표시용 닉네임. **식별에 쓰지 않는다** — 표시 스냅샷일 뿐이다. */
     readonly name: string;
   };
-  /** 원문 메시지. `!` 로 시작하는 것만 보낸다(프라이버시 — 일반 대화는 서버에 오지 않는다). */
+  /**
+   * 원문 메시지. `!` 로 시작하는 것만 보낸다(프라이버시 — 일반 대화는 서버에 오지 않는다).
+   * 예외: `vs` 가 든 한 줄 대화는 런너가 `!vs <원문>` 으로 바꿔 보낸다(2026-12-02).
+   */
   readonly message: string;
   /** Unix epoch **초**. */
   readonly timestamp: number;

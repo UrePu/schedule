@@ -7,6 +7,10 @@
  * 방에 뿌린다. 텔레그램 글루(`telegram-glue.mjs`)와 **하는 일이 똑같다** — 서버 계약이
  * 런너 비종속이라 서버는 0줄 바뀌지 않는다.
  *
+ * 예외 하나(2026-12-02): `!` 없이 친 `루미 vs 듀블 vs 메르` · `1vs2vs3` 같은 **vs 뽑기 줄**도
+ * `!vs <원문>` 으로 바꿔 넘긴다. 그 밖의 일반 대화는 여전히 서버에 가지 않는다
+ * (`normalizeCommand` 위 블록 주석).
+ *
  * ─────────────────────────────────────────────────────────────────────────────
  * ⚠️ 이 파일은 **ES5 로만 쓴다**
  * ─────────────────────────────────────────────────────────────────────────────
@@ -1004,11 +1008,157 @@ function postCommand(message, senderName) {
 // 메시지 처리
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** `/명령` 도 `!명령` 으로 받는다. 방마다 습관이 다르다. */
+/*
+  ★ ═══════════════════════════════════════════════════════════════════════
+    **`!` 없는 `A vs B` 줄도 서버에 넘긴다** (2026-12-02)
+    ═══════════════════════════════════════════════════════════════════════
+  발주 지시: *"그냥 아무 맥락없이 1vs2vs3 해도 나오게하라는건데"*. 서버는 이미 `!vs <본문>` 을
+  뽑기로 처리한다(`src/lib/domain/vs-pick.ts` · `commands.ts` `handleVsPick`). 런너는 `!` 없는 vs 줄을
+  `!vs <원문>` 으로 바꿔 넘기기만 한다.
+
+  ★ 왜 `"!" + 원문` 이 아니라 `"!vs " + 원문` 인가: 서버는 첫 토큰이 **아는 명령이면 그 명령이
+    이긴다**(`parseIncoming`). `숙제 vs 보스` 를 `!숙제 vs 보스` 로 넘기면 `!숙제` 가 실행된다.
+    이름을 `vs` 로 박아 두면 본문이 무엇으로 시작하든 뽑기다.
+
+  가르는 규칙은 서버와 같고 단순하다. 발주 지시(같은 날): *"복잡하게 하지말고 그냥 vs기준으로 앞 뒤
+  해서 그냥 짜르면안됨?"*. 어디든 `vs`(대소문자만 무시 — `VS_SEPARATOR`)가 나오면 거기서 자른다.
+  양옆 글자 · 띄어쓰기 · 뒤 `.` 는 보지 않는다.
+
+  보내는 조건 — **전부** 만족해야 한다. 하나라도 어긋나면 지금까지처럼 서버에 가지 않는다.
+    · 한 줄이다. 여러 줄 글은 뽑기가 아니라 대화다.
+    · 앞뒤 공백을 자른 길이가 `VS_LINE_MAX_LENGTH`(100, UTF-16 `length`) 이하다. 긴 붙여넣기 글
+      어딘가에 `vs` 가 끼어 있다고 뽑기로 보내지 않기 위해서다.
+    · `://` 가 없다. 링크 안의 `vs`(`https://a.com/vs/b`)를 뽑기로 보내지 않기 위해서다.
+    · `vs` 가 있고, 그것으로 가른 조각 중 공백 아닌 글자가 있는 것이 **둘 이상**이다. 둘 미만이면 서버가
+      사용법(`🎲 둘 이상 적어 주세요.`)을 답하는데, `!` 를 치지도 않은 일반 대화(`루미vs`)에
+      사용법이 뜨면 안 된다. 그래서 런너가 미리 세어 보고 안 보낸다.
+
+  ⚠️ 대가(소유자 수용): 뽑기 의도가 없는 대화에도 `🎲 …` 로 답한다 — `한국 vs 일본 봤어?` · `1vs1 뜨자`
+     는 물론, 단어 안에 `vs` 가 든 `devs 모임`(`de` / `모임`) · `obvs 맞음` 도 뽑기가 된다. 그런 줄은
+     **서버에 가므로 서버 명령 로그에 남는다** — "일반 대화는 서버에 가지 않는다"가 vs 줄에 한해서는
+     깨진다. 폰 로그에는 `commandHead` 가 머리 `!vs` 만 남기므로 대화 원문이 찍히지 않는다.
+
+  ⚠️ `VS_SEPARATOR` 는 서버 `VS_SEPARATOR` 와 **같은 글자 그대로**다(`/[vV][sS]/`, 플래그 없음). `i` · `u`
+     의 대소문자 접기는 엔진마다 다를 수 있어서(서버 V8 의 `iu` 는 U+017F 를 `s` 로 친다) 글자로 적었다.
+     서버 `splitVsCandidates` 를 고치면 `vsCandidateCount` 도 고쳐야 한다 — 어긋나면 런너는 "둘 이상"이라
+     보냈는데 서버는 사용법을 답하거나, 그 반대로 뽑기가 될 줄을 런너가 버린다.
+
+  ★ 서버는 DB 가 멈춰도 `!vs` 에는 오류 문구 대신 평소 뽑기 답을 낸다(`route.ts` `failureReplyFor`).
+    그래서 장애 중에 위 같은 일반 대화마다 `⚠️` 가 뜨지는 않는다.
+*/
+
+/** 이 길이(UTF-16 `length`, 앞뒤 공백을 자른 뒤)를 넘는 줄은 vs 뽑기로 보내지 않는다. */
+var VS_LINE_MAX_LENGTH = 100;
+
+/** 서버 `VS_MAX_CANDIDATES` 와 같아야 한다 — 후보는 앞에서부터 이만큼만 센다. */
+var VS_MAX_CANDIDATES = 20;
+
+/**
+ * 구분자 — 서버 `VS_SEPARATOR` 와 같은 글자 그대로(위 블록 주석). `g` 를 붙이지 않는다 — `test()` 가
+ * `lastIndex` 를 들고 다니면 같은 줄이 번갈아 참 · 거짓이 된다. `split()` 은 `g` 없이도 모든 자리에서 가른다.
+ */
+var VS_SEPARATOR = /[vV][sS]/;
+
+/**
+ * V8 정규식 `\s` 와 **같은 집합**(WhiteSpace + LineTerminator). 서버는 이것으로 후보를 접고 자른다.
+ * Rhino 의 `\s` 가 같은 집합이라는 보장이 없어 코드로 직접 적는다.
+ */
+function isVsSpace(code) {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/** 서버 `hasVsSeparator(text)` 와 같다 — 어디든 `vs`(대소문자 무시)가 있는가. */
+function vsHasSeparator(text) {
+  return VS_SEPARATOR.test(text);
+}
+
+/** 공백 아닌 글자가 하나라도 있는가 — 서버에서 그 조각이 빈 후보가 아닌가. */
+function vsHasContent(text) {
+  var i;
+  for (i = 0; i < text.length; i++) {
+    if (!isVsSpace(text.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+/**
+ * 서버 `splitVsCandidates(text).length` 와 **같은 값**(20 상한 포함).
+ *
+ * `vs` 가 있으면 그것으로 전부 가른 조각 중 공백 아닌 글자가 있는 조각의 수, 없으면 공백으로 가른 낱말
+ * 수다. 보낼지 말지는 `vsPickCommand` 가 `vs` 유무와 함께 본다(낱말 수로는 보내지 않는다).
+ */
+function vsCandidateCount(text) {
+  var pieces;
+  var count = 0;
+  var i;
+  var inWord = false;
+
+  if (vsHasSeparator(text)) {
+    pieces = text.split(VS_SEPARATOR);
+    for (i = 0; i < pieces.length; i++) {
+      if (vsHasContent(pieces[i])) count++;
+    }
+  } else {
+    for (i = 0; i < text.length; i++) {
+      if (isVsSpace(text.charCodeAt(i))) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        count++;
+      }
+    }
+  }
+  return count > VS_MAX_CANDIDATES ? VS_MAX_CANDIDATES : count;
+}
+
+/** 줄바꿈(LF · CR · U+2028 · U+2029)이 없는가. */
+function vsIsOneLine(text) {
+  var i;
+  var code;
+  for (i = 0; i < text.length; i++) {
+    code = text.charCodeAt(i);
+    if (code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029) return false;
+  }
+  return true;
+}
+
+/**
+ * `!` · `/` 로 시작하지 않는 줄(앞뒤 공백을 자른 것)이 vs 뽑기면 `"!vs " + 원문`, 아니면 `null`.
+ * 조건과 이유는 위 블록 주석.
+ */
+function vsPickCommand(trimmed) {
+  if (trimmed === "") return null;
+  if (trimmed.length > VS_LINE_MAX_LENGTH) return null;
+  if (!vsIsOneLine(trimmed)) return null;
+  if (trimmed.indexOf("://") >= 0) return null;
+  if (!vsHasSeparator(trimmed)) return null;
+  if (vsCandidateCount(trimmed) < 2) return null;
+  return "!vs " + trimmed;
+}
+
+/**
+ * 서버에 넘길 명령 문자열. 넘기지 않을 줄이면 `null`.
+ *
+ *   · `!명령` 은 그대로, `/명령` 도 `!명령` 으로 받는다. 방마다 습관이 다르다.
+ *   · 그 밖의 줄은 **vs 뽑기 줄만** `!vs <원문>` 으로 넘긴다(2026-12-02, 위 블록 주석 ·
+ *     `vsPickCommand`). 나머지 일반 대화는 `null` — 서버에 가지 않는다.
+ */
 function normalizeCommand(text) {
   var trimmed = String(text).replace(/^\s+/, "").replace(/\s+$/, "");
   var head = trimmed.charAt(0);
-  if (head !== "!" && head !== "/") return null;
+  if (head !== "!" && head !== "/") return vsPickCommand(trimmed);
   var body = trimmed.substring(1);
   if (body === "") return null;
   return "!" + body;
@@ -1025,14 +1175,17 @@ function commandHead(text) {
  *
  * ★ 2026-09-28 에 앞부분이 통째로 사라졌다 — 방 키 조회 · `!페어링` · `!별칭` ·
  *   `!방정보` · 미연결 방 안내(10분 쿨다운)가 전부 **방을 다루는 코드**였다. 서버가 방을
- *   모르게 됐으므로 런너도 알 필요가 없다. 남은 것은 "! 로 시작하면 서버에 넘긴다"뿐이다.
+ *   모르게 됐으므로 런너도 알 필요가 없다. 남은 것은 "`!` · `/` 로 시작하면 서버에 넘긴다"와,
+ *   2026-12-02 에 더한 "`!` 없는 vs 뽑기 줄은 `!vs <원문>` 으로 넘긴다"뿐이다(`normalizeCommand`).
  * ★ 답장은 `replier.reply` — **온 자리에 답한다.** 방 이름이 필요 없는 유일한 길이고,
  *   그래서 이 변경이 성립한다(`Api.replyRoom` 은 방 이름을 요구해서 함께 내려갔다).
  */
 function handleMessage(text, senderName, replier) {
   var command = normalizeCommand(text);
-  if (command === null) return; // 일반 대화 — 여기서 버린다. 서버에 가지 않는다.
+  // 명령도 vs 뽑기 줄도 아닌 일반 대화 — 여기서 버린다. 서버에 가지 않는다.
+  if (command === null) return;
 
+  // 머리만 남긴다. vs 뽑기 줄은 `!vs` 만 찍혀 대화 원문이 폰 로그에 남지 않는다.
   Log.i(commandHead(command) + " <- " + senderName);
   var answer = postCommand(command, senderName);
   if (answer === null) return; // 실패는 침묵. 재시도 큐에 넣지 않는다.

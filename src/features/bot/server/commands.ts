@@ -15,6 +15,7 @@ import "server-only";
  *          · `!% [닉네임]` 경험치 7일 (2026-11-18, `./exp-history.ts`) · `!ㅎ` = `!환산` 별칭 (같은 날)
  *          · `!ㄼ` · `!ㄹㅂ [닉네임]` 최근 10번의 레벨업 날짜 (2026-11-18, `./level-history.ts`)
  *          · `!ㅅ` = `!숙제` 별칭 (같은 날)
+ *          · `!vs` · `!루미 vs 듀블 vs 메르` 재미용 뽑기 (2026-12-02, `parseIncoming` · `handleVsPick`)
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * 2026-09-28: **`!제외` · `!제외해제` 를 삭제했다**
@@ -89,6 +90,8 @@ import "server-only";
  * - 모든 답장은 `toPlaintext()` 를 통과한다 — 마크다운·공백 정렬 금지, 350자·12줄 예산.
  */
 
+import { randomInt } from "node:crypto";
+
 import type { AdminDb } from "@/lib/supabase/admin-db";
 import { kstWeekdayKo } from "@/components/domain/kst-format";
 import { buildShareUrl } from "@/features/share/server/share-token";
@@ -102,11 +105,13 @@ import {
 } from "@/lib/domain/drop-split";
 import { resolveBossDuration } from "@/lib/domain/boss-duration-estimate";
 import { formatApproxDuration } from "@/lib/domain/boss-duration-distribute";
+import { hasVsSeparator, pickVs } from "@/lib/domain/vs-pick";
 import { kstDayKey, kstMoment } from "@/lib/time/kst-wallclock";
 import { formatKst } from "@/lib/time/week";
 import { formatMesoCompact } from "@/lib/utils";
 
 import {
+  COMMAND_PREFIX,
   formatClockMinute,
   formatIsoWeekdayKo,
   isoWeekdayOfDayKey,
@@ -405,6 +410,18 @@ const KNOWN_COMMANDS = [
   "ㅂㅂ",
   "ㅇㅈ",
   "ㄱㅁ",
+  /*
+    `!vs` — 재미용 뽑기(발주 2026-12-02: *"루미 vs 듀블 vs 메르 처럼 그냥 심심할때 쓰는 vs ㄱㄱ"*).
+    같은 이유로 **맨 뒤**다. 이 이름으로 오는 길은 둘이다:
+      (a) `!vs 루미 듀블 메르` · `!VS …` — 파서가 이름을 소문자로 접으므로 이 `case` 로 바로 온다.
+      (b) `!루미 vs 듀블 vs 메르` · `!루미vs듀블vs메르` — 첫 토큰이 **아는 명령이 아니고** `!` 뒤 본문
+          어디든 `vs` 가 있으면(대소문자 무시 · 붙여 써도 된다 · 단어 안이어도 된다 — `lib/domain/vs-pick.ts`)
+          `parseIncoming` 이 이 이름으로 바꿔 넘긴다. 그래서 `isAnsweredCommand` · 오류 답장 분류 ·
+          디스패처가 (b) 를 따로 알 필요 없이 같은 판정을 한다.
+    ★ **오타 제안 후보가 아니다**(`NEVER_SUGGESTED`). 라틴 두 글자라 편집거리 1 이 `!v` · `!s` · `!ms` ·
+      `!ps` · `!ss` 같은 잡담에 다 걸린다. 그래서 이 이름을 넣어도 다른 입력이 받는 제안은 하나도 바뀌지 않는다.
+  */
+  "vs",
 ] as const;
 
 /**
@@ -424,6 +441,10 @@ function isKnownCommand(name: string): name is KnownCommand {
  *
  * 거짓이면 평소 침묵하는 미인식 메시지이고, 장애 중에도 침묵한다(`api/bot/command/route.ts`).
  * DB 를 보지 않으므로 DB 가 멈춘 상황에서도 답이 나온다.
+ *
+ * ⚠️ `name` 은 **`parseIncoming` 을 거친** 이름이어야 한다. `!루미 vs 듀블` 같은 뽑기는 거기서 `vs` 로
+ *    바뀌어 오므로 여기서는 아는 명령이다. `parseCommand` 의 이름을 바로 넣으면 `루미` 가 되어 침묵으로
+ *    판정된다 — 라우트는 `parseIncoming` 결과 하나로 이 판정 · 오류 문구 · `runCommand` 를 모두 한다.
  */
 export function isAnsweredCommand(name: string): boolean {
   return isKnownCommand(name) || suggestion(name) !== null;
@@ -540,7 +561,50 @@ export async function runCommand(
     case "ㄼ":
     case "ㄹㅂ":
       return handleLevelHistory(context, parsed, account);
+
+    case "vs":
+      return handleVsPick(parsed, account);
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// !vs — 재미용 뽑기
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 후보 중 하나를 `🎲 <후보>` 한 줄로 답한다(발주 2026-12-02). 가르기 · 정리 규칙은 `lib/domain/vs-pick.ts`.
+ *
+ * - `parsed.rest` 가 후보 원문이다. (a) `!vs 루미 듀블` 은 이름 뒤, (b) `!루미 vs 듀블` 은 `parseIncoming` 이
+ *   `!` 뒤 전체를 넣어 준다.
+ * - 계정이 필요 없다 — 미연결 발신자도 같은 답이다. `userId` 는 연결돼 있으면 로그에 남긴다.
+ * - 쓰지 않는다. 그래서 오류 답장은 읽기 문구다(`command-failure.ts`).
+ * - 같은 후보가 연달아 뽑혀 직전 답장과 같아지면 라우트의 도배 방지 표지가 가른다(`differentiate`).
+ *   여기서 따로 하지 않는다.
+ * - 답장 조립은 `vsPickReply` 하나다 — 라우트의 장애 경로도 같은 함수를 부른다.
+ */
+function handleVsPick(parsed: ParsedCommand, account: BotAccount | null): CommandOutcome {
+  const { reply, tag } = vsPickReply(parsed.rest);
+  return { reply, tag, userId: account?.userId ?? null };
+}
+
+/**
+ * `!vs` 답장(표지 없는 평문)과 로그 태그. **DB 도 `await` 도 없다** — 후보 원문만 있으면 된다.
+ *
+ * ★ 라우트가 장애 경로에서도 이것을 부른다(`api/bot/command/route.ts` `failureReplyFor`). 런너가 `!` 없는 일반
+ *   대화(`한국 vs 일본 봤어?`)까지 `!vs` 로 넘기므로, DB 가 멈췄을 때 오류 문구를 내면 그런 잡담마다 `⚠️` 가
+ *   뜬다. 뽑기는 DB 가 필요 없으니 장애 중에도 평소 답을 낸다. 그래서 정상 경로(`handleVsPick`)와 장애 경로가
+ *   **같은 함수**를 써야 한다 — 따로 두면 문구가 갈린다.
+ * - 균등 추출은 `node:crypto` `randomInt` 다. `Math.random` 의 `floor(x × n)` 과 달리 나머지 치우침이 없다.
+ */
+export function vsPickReply(rest: string): {
+  readonly reply: string;
+  readonly tag: "vs:사용법" | "vs:뽑기";
+} {
+  const result = pickVs(rest, (n) => randomInt(0, n));
+  if (result.kind === "usage") {
+    return { reply: lines("🎲 둘 이상 적어 주세요.", "!루미 vs 듀블 vs 메르"), tag: "vs:사용법" };
+  }
+  return { reply: lines(`🎲 ${result.choice}`), tag: "vs:뽑기" };
 }
 
 /**
@@ -666,12 +730,27 @@ const SUGGESTION_MIN_LENGTH = 2;
  */
 const JAMO_ONLY = /^[ㄱ-ㆎ]+$/u;
 
+/**
+ * 위 두 규칙에 걸리지 않지만 **이름을 콕 집어** 오타 제안에서 빼는 명령(2026-12-02, `!vs` 를 넣으며).
+ *
+ * ★ `vs` 는 라틴 두 글자라 길이 규칙을 통과하는데, 편집거리 1 안에 `!v` · `!s` · `!ms` · `!ps` · `!ss` ·
+ *   `!vx` · `!vs1` 같은 영문 잡담이 걸린다 — 빼지 않으면 1,027개 이름이 새로 제안을 받는다(전수 비교
+ *   2026-12-02, research-KAKAO-BOT §2.8.3).
+ *   재미용 명령 하나 때문에 그 잡담이 전부 "!vs를 말씀하신 건가요?" 를 받고, 장애 중에는
+ *   `isAnsweredCommand` 를 통해 오류 답장까지 받는다. 그래서 뺀다.
+ * ⚠️ 대가: `!v 루미 듀블` 같은 진짜 오타도 침묵한다. 다만 본문 어디든 `vs` 가 있으면(`!bs 루미 vs 듀블` ·
+ *    `!루미vs듀블` · `!devs`) 오타와 상관없이 뽑기로 간다(`parseIncoming`). 그래서 위 예의 `!vs1` 은 제안
+ *    단계까지 오지 않는다 — `vs` 가 들어 있고 후보가 하나라 뽑기 사용법을 받는다.
+ */
+const NEVER_SUGGESTED: ReadonlySet<string> = new Set<KnownCommand>(["vs"]);
+
 /** 편집거리 1 이내면 오타로 보고 한 줄 제안한다. 그 밖에는 **침묵**이다. */
 function suggestion(name: string): string | null {
   const candidate = KNOWN_COMMANDS.find(
     (known) =>
       known.length >= SUGGESTION_MIN_LENGTH &&
       !JAMO_ONLY.test(known) &&
+      !NEVER_SUGGESTED.has(known) &&
       editDistanceWithin1(known, name),
   );
   if (candidate === undefined) return null;
@@ -3001,7 +3080,36 @@ async function handleCrystalPatch(
   };
 }
 
-/** 라우트가 원문 메시지를 넘기면 파싱까지 여기서 끝낸다. `!` 가 아니면 `null`. */
+/**
+ * 라우트가 원문 메시지를 넘기면 파싱까지 여기서 끝낸다. `!` 가 아니면 `null`.
+ *
+ * ★ **`!루미 vs 듀블 vs 메르` · `!루미vs듀블vs메르` 는 여기서 `!vs` 가 된다**(2026-12-02). 조건은 둘 다다:
+ *   1. 첫 토큰이 **아는 명령이 아니다** — 기존 명령이 언제나 이긴다(`!환산 vs 루미` 는 `!환산`,
+ *      `!숙제 루미vs듀블` 은 `!숙제`).
+ *   2. `!` 뒤 **본문 전체**에 `vs`(대소문자 무시)가 어디든 있다(`hasVsSeparator` — 규칙은 `lib/domain/vs-pick.ts`
+ *      머리 주석, 발주 2026-12-02: *"복잡하게 하지말고 그냥 vs기준으로 앞 뒤 해서 그냥 짜르면안됨?"*).
+ *      ⚠️ 판정은 `rest` 가 아니라 본문으로 한다 — `!루미vs듀블` 은 `vs` 가 **첫 토큰 안**에 있어서 `rest` 가
+ *         비어 있다.
+ *      후보가 둘 미만이면(`!루미vs` · `!vs루미 듀블 메르` · `!devs`) `handleVsPick` 이 사용법을 답한다.
+ *   그러면 이름을 `vs` 로, `rest` 를 `!` 뒤 **전체**로 바꿔 넘긴다(`raw` 는 그대로라 로그에는 친 그대로 남는다).
+ *   ⚠️ 대가(소유자 수용): 단어 안의 `vs` 도 걸린다 — `!devs 모임` 은 `[de, 모임]` 뽑기다.
+ * ★ 여기서 바꾸는 이유: 라우트는 이 결과 하나로 `isAnsweredCommand` · 오류 문구(`commandFailureReply`) ·
+ *   `runCommand` 를 모두 돌린다. 한 곳에서 바꾸면 셋이 같은 판정을 하고, 오타 제안(`suggestion`)보다
+ *   **앞**이 된다 — `!파미 vs 루미` 가 `!파티` 제안으로 새지 않는다.
+ * ⚠️ `!%` 는 파서가 이미 아는 이름 `%` 로 접어 오므로 1 에서 걸린다(`!%루미 vs 듀블` · `!%루미vs듀블` 은 `!%`).
+ */
 export function parseIncoming(message: string): ParsedCommand | null {
-  return parseCommand(message);
+  const parsed = parseCommand(message);
+  if (parsed === null) return null;
+  if (isKnownCommand(parsed.name)) return parsed;
+
+  // `raw` 는 공백을 한 칸으로 접고 다듬은 `!…` 원문이다(`parseCommand`). 첫 토큰의 대소문자도 살아 있다.
+  const body = parsed.raw.slice(COMMAND_PREFIX.length).trim();
+  if (!hasVsSeparator(body)) return parsed;
+  return {
+    name: "vs",
+    args: body.split(" ").filter((token) => token !== ""),
+    rest: body,
+    raw: parsed.raw,
+  };
 }
