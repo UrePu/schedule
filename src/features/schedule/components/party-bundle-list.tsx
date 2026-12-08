@@ -28,6 +28,7 @@ import {
 } from "@/lib/domain/party-title";
 import type { PartyBossBrief } from "@/types/domain";
 
+import { describeFixedSlot, describeFixedSlotSkip } from "../lib/fixed-slot";
 import type { PartyBundleWire } from "../types";
 import { josa } from "@/lib/text/josa";
 
@@ -44,6 +45,10 @@ import { josa } from "@/lib/text/josa";
  *   그 넷이 묶음을 서로 구분하는 축 전부다. 이름은 보스 줄임말(`익세 하대 하카 3인`)이라
  *   같은 보스를 캐릭터만 바꿔 도는 두 묶음은 **이름이 같을 수 있고**, 그때 실제로 가르는
  *   것은 캐릭터 줄이다.
+ * ★ **고정팟 줄**(2026-12-08)은 그 묶음에 활성 고정팟이 있을 때만 선다 — `고정 · 매주 목 21:00`.
+ *   **읽기 전용**이다. 고정은 일정표(`/`)의 빈 칸에서 걸고 일정 상세에서 푼다. 여기에 버튼을
+ *   두면 "어느 주의 어느 런을 치우는가" 를 이 카드가 말해야 하는데, 그 답은 상세 창이 갖고 있다.
+ *   이번 주 이상의 회차를 자동으로 못 잡았으면 그 아래 경고 한 줄(`12/17 자동으로 잡지 못함 — 사유`).
  * ★ 분배 요약이 **상속을 그대로 말한다.** `파티 설정 따름` 과 `균등` 을 한 글자로 접으면
  *   (둘 다 결과가 1/n 일 수 있다) 파티 분배를 바꿨을 때 어느 묶음이 따라오는지 알 수
  *   없어진다 — 비어 있음이 뜻을 갖는 설계(§1.3 D4 기조)를 화면이 지키는 자리다.
@@ -276,7 +281,35 @@ export function PartyBundleList({
                         잡힌 일정{" "}
                         <span className="tabular-nums">{bundle.runCount}</span>건
                       </span>
+                      {bundle.fixedSlot === null ? null : (
+                        <span className="text-body-sm text-ink-muted">
+                          <strong className="font-semibold text-ink">고정</strong>{" "}
+                          · {describeFixedSlot(bundle.fixedSlot)}
+                        </span>
+                      )}
                     </span>
+                    {/*
+                      ── **고정팟이 회차를 못 잡았다** (2026-12-08 2라운드 D6) ──────────
+                      ★ 자동 생성은 크론이 사람 없이 하므로, 실패를 말할 자리가 여기뿐이다.
+                        이번 주 이상의 회차일 때만 선다(서버가 판정 — `toFixedSlotSkipNote`).
+                      ★ 주황은 면과 아이콘만, **문장은 ink · 14px** 다(§4). 실패(빨강)가 아니라
+                        "그 회차는 비어 있다 — 필요하면 손으로 잡아라" 는 주의다.
+                    */}
+                    {bundle.fixedSlot?.lastSkip ? (
+                      <span className="flex items-start gap-1.5 rounded-md border border-chip-soon-border bg-chip-soon-bg px-2 py-1 text-body-sm text-ink">
+                        <TriangleAlert
+                          aria-hidden
+                          size={16}
+                          className="mt-0.5 shrink-0 text-tertiary"
+                        />
+                        <span className="min-w-0">
+                          {describeFixedSlotSkip(
+                            bundle.fixedSlot,
+                            bundle.fixedSlot.lastSkip,
+                          )}
+                        </span>
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">

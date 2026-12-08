@@ -31,6 +31,7 @@ import "server-only";
 
 import { ApiError } from "@/features/auth/server/http";
 import type {
+  FixedSlotBrief,
   TimetableParticipant,
   TimetableRun,
 } from "@/features/schedule/types";
@@ -40,9 +41,10 @@ import type {
  * 어긋나고, 실제로 대시보드가 60 으로 흘러 있었다.
  */
 import { DEFAULT_RUN_MINUTES } from "@/lib/domain/run-grouping";
-import { getAdminDb } from "@/lib/supabase/admin-db";
+import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
 import type { WeekKey } from "@/types/domain";
 
+import { toFixedSlotBrief } from "../lib/fixed-slot";
 import {
   classifyRunClear,
   isRunClearedElsewhere,
@@ -69,6 +71,44 @@ function unwrap<T>(result: QueryResult<T>, context: string): T {
     throw ApiError.internal();
   }
   return result.data;
+}
+
+/**
+ * 그 런들을 만든 **활성** 고정팟 규칙 (2026-12-08). `run_id` → 규칙.
+ *
+ * ★ 2단의 다른 조회와 **나란히** 돈다(왕복이 늘지 않는다). 1단 임베딩에 넣지 않은 이유:
+ *   `party_fixed_slots` 는 마이그레이션 `20261208120000` 의 표라, 적용 전에 1단에 섞으면
+ *   **시간표 전체**가 500 이 된다. 따로 읽으면 없을 때 배지만 빠진다.
+ * ★ 끝난 규칙(`ended_at`)은 담지 않는다 — "고정" 은 앞으로도 매주 잡힌다는 약속이다(`toFixedSlotBrief`).
+ * ★ 표가 없거나(42P01 · PGRST205) 컬럼이 없거나(42703 · PGRST204) **다른 이유로 실패해도** 빈 맵이다.
+ *   배지 하나 때문에 "나 언제 어디로 가야 하지" 가 통째로 안 보이면 안 된다. 원문은 로그에 남긴다.
+ */
+async function loadRunFixedSlots(
+  db: AdminDb,
+  runIds: readonly string[],
+): Promise<ReadonlyMap<string, FixedSlotBrief>> {
+  const byRun = new Map<string, FixedSlotBrief>();
+  const result = await db
+    .from("party_runs")
+    .select("id,party_fixed_slots(id,day_offset,start_minute,ended_at)")
+    .in("id", [...runIds])
+    .not("fixed_slot_id", "is", null);
+  if (result.error !== null) {
+    const missing = ["42P01", "PGRST205", "42703", "PGRST204", "PGRST200"].includes(
+      result.error.code,
+    );
+    if (!missing) {
+      console.error(`[timetable-repo] 고정팟 조회: ${result.error.message}`);
+    }
+    return byRun;
+  }
+  for (const row of result.data) {
+    const slot = row.party_fixed_slots;
+    if (slot === null) continue;
+    const brief = toFixedSlotBrief(slot);
+    if (brief !== null) byRun.set(row.id, brief);
+  }
+  return byRun;
 }
 
 /**
@@ -175,7 +215,7 @@ export async function fetchMyTimetable(
   );
   const cycleTargets = [...cycleTargetByRun.values()];
 
-  const [roster, numbers, clears, cycleClears] = await Promise.all([
+  const [roster, numbers, clears, cycleClears, fixedSlotByRun] = await Promise.all([
     (async () =>
       unwrap(
         await db
@@ -233,6 +273,7 @@ export async function fetchMyTimetable(
       ),
       cycleTargets,
     ),
+    loadRunFixedSlots(db, runIds),
   ]);
 
   const partyNoById = new Map(numbers.map((row) => [row.party_id, row.party_no]));
@@ -373,6 +414,7 @@ export async function fetchMyTimetable(
           ),
           clearedAt: clearedAtByRun.get(run.id) ?? null,
           participants: participantsByRun.get(run.id) ?? [],
+          fixedSlot: fixedSlotByRun.get(run.id) ?? null,
         },
       ];
     })

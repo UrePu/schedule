@@ -40,14 +40,39 @@
 export { DEFAULT_RUN_MINUTES as DEFAULT_DURATION_MINUTES } from "@/lib/domain/run-grouping";
 
 /**
- * **고정팟** — 체크 한 번에 잡히는 주 수(이번 주 포함).
+ * **일정에 데려갈 내 캐릭터의 기본값** — 등록 창과 고정팟 자동 생성이 같은 한 함수를 쓴다.
  *
- * 발주자(2026-08-19): *"보스 일정 등록할때 고정팟 체크가 있었으면 함. 매주 같은시간에
- * 가는 파티도 있어."*
+ *   · `preferredId` — 서버가 푼 "이 묶음으로 가면 데려갈 캐릭터"(묶음 지정 → 파티 기본값, 서버
+ *     쪽은 본캐까지 — `fetchMyBundles` 의 `myCharacterId` · `loadMyRunCharacterId`). **추적 확인 전**
+ *     값이다 — 추적을 끊은 캐릭터가 묶음에 남아 있을 수 있다.
+ *   · `candidateIds` — 추적 중이고 넥슨 목록에서 사라지지 않은 내 캐릭터(`fetchMyRunCharacters`),
+ *     **본캐가 맨 앞**이다.
  *
- * 4주인 이유는 **되돌리는 비용**이다. 반복은 규칙이 아니라 행으로 펼쳐지므로(그래야 특정
- * 주만 빠지는 것을 표현할 수 있다) 취소는 한 건씩 지우는 일이 된다. 보스 4개짜리 묶음이면
- * 4주치가 이미 16건이고, 그 이상은 잘못 눌렀을 때 치우는 쪽이 더 큰 일이 된다.
- * 서버 상한은 8주이며(`runs` 라우트), 이 값을 올리려면 그 상한 안이어야 한다.
+ * `preferredId` 가 후보 안에 있으면 그것, 아니면 첫 후보(본캐), 후보가 없으면 `null`.
+ *
+ * ★ 2026-12-08 고정팟 2라운드에서 이 자리로 모았다. 그 전에는 등록 창이 같은 식을 줄 안에
+ *   적어 두었고, 자동 생성은 등록 때 값을 얼려 썼다 — 묶음 캐릭터를 바꿔도 고정팟만 옛
+ *   캐릭터로 잡혔다. ⚠️ 봇 `!보스`(`bot/server/commands.ts`)에 같은 식이 한 벌 더 있다.
  */
-export const FIXED_PARTY_WEEKS = 4;
+export function pickRunCharacterId(
+  candidateIds: readonly string[],
+  preferredId: string | null,
+): string | null {
+  if (preferredId !== null && candidateIds.includes(preferredId)) {
+    return preferredId;
+  }
+  return candidateIds[0] ?? null;
+}
+
+/*
+ * ★ 2026-12-08 — 여기 있던 `FIXED_PARTY_WEEKS = 4` 를 **지웠다.**
+ *
+ *   "고정팟" 체크가 4주치를 행으로 한꺼번에 펼치던 시절의 상수다. 고정팟은 이제 **규칙**이다
+ *   (`party_fixed_slots` — 마이그레이션 `20261208120000`): 등록 창이 `fixed: true` 를 보내면
+ *   서버가 이번 주 런을 만들고 규칙을 저장하며, 다음 주부터는 크론이 매주 하나씩 만든다
+ *   (`features/schedule/server/fixed-slots.ts`). 그래서 "몇 주치" 라는 숫자 자체가 없다.
+ *   한 주만 빠지는 것은 그 주 런을 지우는 것으로, 끝내는 것은 일정 상세의 "고정 해제" 로 한다.
+ *
+ *   지울 때 이 상수를 읽는 곳은 이미 하나도 없었다. `repeatWeeks` 입력(서버 상한 8주)은
+ *   API 에 남아 있지만(화면은 언제나 1 을 보낸다) 고정팟과는 별개의 경로이고 함께 쓸 수 없다.
+ */

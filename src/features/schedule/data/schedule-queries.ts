@@ -26,6 +26,8 @@ import type {
   BundleOptionWire,
   ChangeRunParticipantCharacterBody,
   ChangeRunParticipantCharacterResult,
+  FixedSlotEndResponse,
+  FixedSlotRegistration,
   GuestDeleteResult,
   GuestManageSnapshot,
   MyBundlesResponse,
@@ -92,8 +94,16 @@ export interface CreateRunBody extends Omit<
    * ★ 보내면 그 값으로 깔리고 **파티에도 저장된다**(발주 지시 2026-10-11).
    */
   readonly bossDurationMinutes?: readonly (number | null)[];
-  /** 고정팟 — 이번 주 포함 몇 주치인가. 생략하면 서버 기본값 1(한 번만). */
+  /**
+   * 여러 주 반복 — 이번 주 포함 몇 주치를 **행으로** 펼치는가. 생략하면 서버 기본값 1(한 번만).
+   * ⚠️ 2026-12-08 부터 화면의 "고정팟" 은 이 값이 아니라 `fixed` 다. 둘을 함께 쓰면 400.
+   */
   readonly repeatWeeks?: number;
+  /**
+   * ★ **고정팟**(2026-12-08) — 참이면 서버가 이번 주 런을 만든 뒤 규칙을 저장하고, 다음 주부터
+   *   매주 같은 요일·시각에 자동으로 잡는다. `bundleId` 가 필수다.
+   */
+  readonly fixed?: boolean;
   /**
    * ★ **어느 보스 묶음으로 잡는가** (2026-10-16, 2단계).
    *
@@ -128,6 +138,10 @@ export interface PartyRunsResponse {
 export interface PartyRunResponse {
   readonly run: ScheduledRunWire;
   readonly runs: readonly ScheduledRunWire[];
+  /** 고정팟으로 등록했고 규칙이 저장됐으면 그 id. 아니면 `null`. */
+  readonly fixedSlotId: string | null;
+  /** `fixed: true` 로 보냈을 때만 non-null(`FixedSlotRegistration` 머리말). */
+  readonly fixed: FixedSlotRegistration | null;
 }
 /** 파티에 등록된 보스 목록. 저장 응답에는 제목이 바뀐 파티도 함께 실린다. */
 export interface PartyBossesResponse {
@@ -619,6 +633,28 @@ export async function createPartyRun(
 export async function createPartyRunBundle(
   input: CreateRunBundleInput & { readonly bundleId?: string },
 ): Promise<readonly ScheduledRun[]> {
+  return (await registerPartyRunBundle(input)).runs;
+}
+
+/** 묶음 등록의 결과 — 만들어진 런 + 고정팟 결과(`fixed: true` 로 보냈을 때만). */
+export interface RegisteredRunBundle {
+  readonly runs: readonly ScheduledRun[];
+  readonly fixedSlotId: string | null;
+  readonly fixed: FixedSlotRegistration | null;
+}
+
+/**
+ * 묶음 등록 — `createPartyRunBundle` 과 같은 요청이고 **응답을 버리지 않는** 쪽이다.
+ *
+ * 일정표 등록 창이 쓴다. 고정팟으로 잡았을 때 "다음 주도 잡혔다" · "고정은 저장되지 않았다" 를
+ * 말하려면 런 목록 말고도 서버의 고정팟 결과가 필요하다.
+ */
+export async function registerPartyRunBundle(
+  input: CreateRunBundleInput & {
+    readonly bundleId?: string;
+    readonly fixed?: boolean;
+  },
+): Promise<RegisteredRunBundle> {
   if (input.entryPartySize < 1) {
     throw new Error("[schedule] 파티 인원수는 1명 이상이어야 합니다.");
   }
@@ -643,8 +679,9 @@ export async function createPartyRunBundle(
     characterId: input.characterId,
     note: input.note,
     /*
-      고정팟. 보내지 않으면 서버 기본값 1(이번 한 번만)이다. 몇 주치인지는 **화면이
-      정해 보낸다** — 서버가 임의로 늘리면 사용자가 만들지 않은 일정이 생긴다.
+      여러 주 반복(행으로 펼침). 보내지 않으면 서버 기본값 1(이번 한 번만)이다. 몇 주치인지는
+      **화면이 정해 보낸다** — 서버가 임의로 늘리면 사용자가 만들지 않은 일정이 생긴다.
+      "고정팟" 은 이 값이 아니라 아래 `fixed` 다(2026-12-08).
     */
     repeatWeeks: input.repeatWeeks,
     /*
@@ -652,13 +689,35 @@ export async function createPartyRunBundle(
       사용자가 고른 것이 묶음이기 때문이다.
     */
     ...(input.bundleId === undefined ? {} : { bundleId: input.bundleId }),
+    // 고정팟. 보낼 때만 싣는다 — 생략은 "한 번만" 이다.
+    ...(input.fixed === true ? { fixed: true } : {}),
   };
 
   const body = await request<PartyRunResponse>(
     `/api/schedule/parties/${encodeURIComponent(input.partyId)}/runs`,
     { method: "POST", body: JSON.stringify(payload) },
   );
-  return body.runs.map(reviveRun);
+  return {
+    runs: body.runs.map(reviveRun),
+    // 옛 서버(필드 없음)와 섞여도 깨지지 않게 `?? null`.
+    fixedSlotId: body.fixedSlotId ?? null,
+    fixed: body.fixed ?? null,
+  };
+}
+
+/**
+ * → `DELETE /api/schedule/fixed-slots/{slotId}` — **고정 해제.**
+ *
+ * 서버가 규칙을 끝내고, 그 규칙이 만든 런 중 **아직 시작하지 않은 주**의 것을 치운다(클리어·드랍이
+ * 붙은 런은 취소로 남는다). 지난 런과 기록은 그대로다. 몇 건을 치웠는지와 걸친 주차를 돌려준다.
+ */
+export async function endFixedSlot(
+  slotId: string,
+): Promise<FixedSlotEndResponse> {
+  return request<FixedSlotEndResponse>(
+    `/api/schedule/fixed-slots/${encodeURIComponent(slotId)}`,
+    { method: "DELETE" },
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

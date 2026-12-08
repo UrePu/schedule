@@ -35,6 +35,7 @@ import { participantLabel } from "@/lib/domain/participant-label";
 import { describeStaleBossMentions } from "@/lib/domain/party-title";
 import { dbQueryOptions, queryKeys } from "@/lib/query-keys";
 import { formatKst, getWeekKey } from "@/lib/time/week";
+import { shiftWeekKey } from "@/lib/time/week-key";
 import { cn } from "@/lib/utils";
 import type {
   BossDifficultyId,
@@ -47,13 +48,22 @@ import type {
 } from "@/types/domain";
 
 import {
-  createPartyRunBundle,
   fetchMyBundles,
   fetchMyRunCharacters,
   fetchParties,
   fetchPartyMembers,
+  registerPartyRunBundle,
 } from "../data";
-import { DEFAULT_DURATION_MINUTES } from "../lib/run-defaults";
+import {
+  describeFixedSlot,
+  describeFixedSlotEndReason,
+  fixedSlotInstant,
+  fixedSlotTimeOf,
+} from "../lib/fixed-slot";
+import {
+  DEFAULT_DURATION_MINUTES,
+  pickRunCharacterId,
+} from "../lib/run-defaults";
 import type { BundleOptionWire, PartyBundleBossWire } from "../types";
 
 /**
@@ -449,11 +459,21 @@ export function TimetableRunDialog({
       (`boss-duration-estimate` 머리말 5절).
   */
 
+  /*
+    ★ **고정팟**(2026-12-08, 발주: *"고정팟 설정 기능좀 넣어줘"*). 켜면 서버가 이번 주 런을
+      만든 뒤 규칙을 저장하고, 다음 주부터 매주 같은 요일·시각에 자동으로 잡는다
+      (`server/fixed-slots.ts`). 기본은 꺼짐 — 한 번 잡는 일정이 대부분이고, 켜 두면
+      사용자가 고르지 않은 다음 주 일정이 생긴다.
+    ★ 묶음을 바꾸면 끈다. 다른 조합에 아까의 고정 의사가 따라가면 안 된다.
+  */
+  const [fixed, setFixed] = useState(false);
+
   const pickBundle = (bundleId: string | null) => {
     setPickedBundleId(bundleId);
     setExcludedBossIds(NO_EXCLUSIONS);
     setExcludedPersonIds(NO_EXCLUSIONS);
     setDurationEdits(NO_DURATION_EDITS);
+    setFixed(false);
   };
 
   const open = startsAt !== null;
@@ -625,13 +645,15 @@ export function TimetableRunDialog({
    *   어긋나면 화면이 보여 준 캐릭터와 실제로 등록되는 캐릭터가 달라진다.
    * ★ 서버가 준 id 도 `characters` 안에서 **다시 찾는다** — 추적을 끊은 캐릭터가 묶음에
    *   남아 있을 수 있고, 목록에 없는 id 를 그대로 보내면 서버가 400 으로 거절한다.
+   * ★ 판정은 `pickRunCharacterId` 한 함수다. **고정팟 자동 생성이 주마다 같은 함수로** 만든
+   *   사람의 캐릭터를 다시 정한다(`server/fixed-slots.ts`) — 두 벌이면 등록 때와 다음 주가 갈린다.
    */
-  const characterId =
-    characters.find(
-      (entry) => entry.characterId === (pickedBundle?.myCharacterId ?? null),
-    )?.characterId ??
-    characters[0]?.characterId ??
-    null;
+  const characterId = pickRunCharacterId(
+    characters.map((entry) => entry.characterId),
+    pickedBundle?.myCharacterId ?? null,
+  );
+  /** 고른 묶음에 이미 걸린 고정팟(`BundleOptionWire.fixedSlot`). 있으면 고정 체크를 막는다. */
+  const bundleFixedSlot = pickedBundle?.fixedSlot ?? null;
   /**
    * 위 `characterId` 가 **사람이 고쳐 둔** 보스별 분(`character_boss_plans.duration_minutes`).
    * 서버가 같은 캐릭터의 같은 행을 읽는다 — 그래서 미리보기의 내 몫 배율이 저장과 같다.
@@ -656,9 +678,13 @@ export function TimetableRunDialog({
 
   const createRun = useMutation({
     mutationFn: (
-      input: CreateRunBundleInput & { readonly bundleId: string },
-    ) => createPartyRunBundle(input),
-    onSuccess: (created) => {
+      input: CreateRunBundleInput & {
+        readonly bundleId: string;
+        readonly fixed: boolean;
+      },
+    ) => registerPartyRunBundle(input),
+    onSuccess: (registered, input) => {
+      const created = registered.runs;
       const first = created[0];
       if (first === undefined || startsAt === null) return;
       /*
@@ -724,6 +750,36 @@ export function TimetableRunDialog({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.db.dashboard.root(),
       });
+      /*
+        ★ **고정팟이면 다음 주도 바뀌었다.** 서버가 등록 직후 다음 주 런을 만들어 두므로
+          (`createFixedSlotForRuns`) 다음 주 시간표 · 파티 목록 · 파티 카드도 낡았다.
+          묶음 두 키(`/parties` 의 "고정 · 매주 …" 줄)는 위에서 이미 날렸다.
+          ⚠️ 접두사로 덮이지 않는다 — 주차가 키의 일부라 이번 주 키가 다음 주를 덮지 못한다.
+      */
+      if (input.fixed) {
+        /*
+          다음 주 + **서버가 실제로 만든 회차**(지난 칸을 고정하면 이번 주도 만들어진다), 그리고
+          **각각의 그다음 주**. 회차(서버가 런에 찍는 `fixed_occurrence_week_key`)는 시간표의 주차
+          키와 다를 수 있다 — 수 23:30 묶음은 목 00:00 을 넘어 다음 주차 키에 뒤 보스를 둔다. 그래서
+          다음 회차를 만들면 W+2 시간표도 바뀐다. 집합이라 겹치는 주를 두 번 날리지 않는다.
+        */
+        const touchedWeekKeys = new Set(
+          [shiftWeekKey(weekKey, 1), ...(registered.fixed?.createdWeekKeys ?? [])].flatMap(
+            (occurrence) => [occurrence, shiftWeekKey(occurrence, 1)],
+          ),
+        );
+        for (const touched of touchedWeekKeys) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.db.runs.list(first.partyId, touched),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.db.runs.timetable(touched),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.db.party.mine(touched),
+          });
+        }
+      }
 
       /*
         ⚠️ **창을 닫고 결과를 말한다**(2026-08-28 발주 지적: *"등록을 눌러도 반응이없음.
@@ -732,10 +788,82 @@ export function TimetableRunDialog({
            누르는 것뿐이라 중복 등록으로 이어진다.
       */
       onClose();
+      const summary = `${pickedBundle?.name ?? "묶음"} · ${pickedBundle?.partyName ?? "파티"} · ${formatKstFull(startsAt)} 시작`;
+      const fixedResult = registered.fixed;
+      if (!input.fixed || fixedResult === null) {
+        toaster.notify({
+          tone: "success",
+          title: `일정 ${String(created.length)}건을 잡았습니다`,
+          description: summary,
+        });
+        return;
+      }
+      /*
+        ★ 고정팟은 **네 갈래로 말한다** — 서버가 실제로 한 일만(우리가 성공했다고 지어내지 않는다).
+          ① 규칙 저장 실패: 이번 주는 잡혔고 고정은 안 됐다(서버가 201 + `fixed.error`).
+          ② 규칙은 저장됐지만 등록 직후 끝났다(`fixed.endedReason` — 3라운드 N5). "매주 자동으로
+             잡힙니다" 라고 말하면 거짓이다.
+          ③ 규칙은 됐지만 다음 주를 지금 못 만들었다(겹침 409 등).
+          ④ 다 됐다.
+        ★ 설명(description)과 사유(detail)는 **서로 맞아야 한다**(3라운드 N6). 설명은 "무엇이
+          안 됐는가" 만 말하고, "그다음에 어떻게 되는가" 는 사유 문장이 말한다 — 사유마다 다음이
+          다르다(겹침은 다음 주부터 이어지고, 만든 사람 이탈은 다시 들어와야 이어진다). 예전 설명은
+          모든 사유에 "그다음 주부터 다시 잡힙니다" 를 붙여, 사유와 어긋나는 약속을 했다.
+      */
+      if (fixedResult.error !== null) {
+        toaster.notify({
+          tone: "warning",
+          title: `일정 ${String(created.length)}건은 잡았지만 고정은 저장하지 못했습니다`,
+          description: `${summary} — 이번 주 한 번만 잡혔습니다.`,
+          detail: fixedResult.error,
+        });
+        return;
+      }
+      const slotTime = fixedSlotTimeOf(startsAt);
+      const fixedLabel = describeFixedSlot(slotTime);
+      if (fixedResult.endedReason !== null) {
+        const madeWeeks = fixedResult.createdWeekKeys.length;
+        toaster.notify({
+          tone: "warning",
+          title: `일정 ${String(created.length)}건은 잡았지만 고정팟은 바로 끝났습니다`,
+          description:
+            madeWeeks === 0
+              ? `${summary} — 이번 주 한 번만 잡혔습니다.`
+              : `${summary} — 함께 잡은 ${String(madeWeeks)}주치 일정은 남아 있고, 그 뒤로는 자동으로 잡지 않습니다.`,
+          detail: describeFixedSlotEndReason(fixedResult.endedReason),
+        });
+        return;
+      }
+      const firstFailure = fixedResult.failedWeeks[0];
+      if (firstFailure !== undefined) {
+        // 주차 키(`2026-W51`)는 사람이 읽는 말이 아니다 — 그 주의 그 날짜로 적는다.
+        const failedDay = formatKst(
+          fixedSlotInstant(firstFailure.weekKey, slotTime),
+          "M/d",
+        );
+        toaster.notify({
+          tone: "warning",
+          title: `고정팟을 걸었습니다 · ${fixedLabel}`,
+          /*
+            `retry` = 일시 오류라 서버가 매시 다시 시도한다("아직") — 아니면 그 주는 자동으로 잡히지
+            않는다. 어느 쪽이든 그다음 이야기는 사유(`detail`)가 한다(위 ★ 설명과 사유).
+          */
+          description: firstFailure.retry
+            ? `이번 일정 ${String(created.length)}건은 잡혔지만 ${failedDay} 일정은 아직 만들지 못했습니다.`
+            : `이번 일정 ${String(created.length)}건은 잡혔지만 ${failedDay} 일정은 자동으로 잡지 못했습니다.`,
+          detail: firstFailure.reason,
+        });
+        return;
+      }
       toaster.notify({
         tone: "success",
-        title: `일정 ${String(created.length)}건을 잡았습니다`,
-        description: `${pickedBundle?.name ?? "묶음"} · ${pickedBundle?.partyName ?? "파티"} · ${formatKstFull(startsAt)} 시작`,
+        title: `고정팟을 걸었습니다 · ${fixedLabel}`,
+        description:
+          fixedResult.createdWeekKeys.length === 0
+            ? `${summary} · 다음 주부터 매주 자동으로 잡힙니다.`
+            : fixedResult.createdWeekKeys.length === 1
+              ? `${summary} · 다음 주 일정도 함께 잡았습니다.`
+              : `${summary} · 앞으로 ${String(fixedResult.createdWeekKeys.length)}주치 일정도 함께 잡았습니다.`,
       });
     },
   });
@@ -750,6 +878,10 @@ export function TimetableRunDialog({
       만들어지고 참가자만 없는 상태가 된다. 그래서 여기가 유일한 관문이다.
       (그 상태를 허용해 두는 것 자체는 옳다: 2026-08-20 결정대로 등록자가 안 가는
        일정도 정상이므로, 서버가 "한 명 이상"을 강제하면 그 쓰임이 막힌다.)
+      ⚠️ **고정팟만은 서버도 막는다**(2026-12-08 3라운드 N5 · 4라운드 R4 — 400). 규칙은 매주
+         "고정한 사람 ∩ 지금 구성원" 으로 잡으므로, 그 교집합이 비면 모든 주가 "구성원이 모두
+         떠났다" 로 건너뛰어진다. 서버는 개수가 아니라 **지금 구성원과의 교집합**으로 본다 — 이
+         창은 구성원만 체크하게 하므로 화면에서는 같은 조건이다.
   */
   const canSubmit =
     pickedBundle !== null &&
@@ -842,8 +974,14 @@ export function TimetableRunDialog({
       participantPersonIds: goingMembers.map((member) => member.personId),
       characterId,
       note: null,
-      /* 고정팟(여러 주 반복)은 이 창의 질문이 아니다 — 한 번만 잡는다. */
+      /*
+        ★ 행을 여러 주로 펼치는 `repeatWeeks` 는 쓰지 않는다 — 언제나 1(이번 주만)이다.
+          "매주 같은 시간" 은 아래 `fixed` 가 **규칙**으로 말한다(2026-12-08). 둘을 함께 보내면
+          서버가 400 으로 거절한다(같은 주에 두 벌이 생기므로).
+      */
       repeatWeeks: 1,
+      // 이미 고정된 묶음이면 체크가 막혀 있다 — 낡은 상태값이 남아 있어도 보내지 않는다.
+      fixed: fixed && bundleFixedSlot === null,
     });
   };
 
@@ -1157,6 +1295,56 @@ export function TimetableRunDialog({
                   )}
                 </>
               )}
+            </section>
+
+            {/*
+              ── **고정팟** (2026-12-08) ───────────────────────────────────────────
+              ★ 체크 하나와 문장 하나다. 요일·시각을 따로 묻지 않는다 — 이 창이 열린 칸이
+                곧 "매주 그 시각" 이다(`describeFixedSlot` 가 같은 값을 적는다).
+              ★ 켰을 때만 설명을 단다. 문장은 14px(`HelperText`)이며, **한 주만 빠지는 법**을
+                여기서 말해 둔다 — 고정을 거는 순간이 그 질문이 처음 생기는 순간이다.
+            */}
+            <section className="flex flex-col gap-1.5">
+              {/*
+                ★ **이미 고정된 묶음이면 체크를 막는다**(2026-12-08 2라운드 D4). 한 묶음에 활성
+                  규칙은 하나다 — 둘이면 같은 주에 두 벌이 잡히고, 상세 창은 한쪽만 보여 줘서 하나를
+                  풀어도 다른 하나가 계속 잡는다. 서버도 런을 만들기 전에 같은 확인으로 거절한다.
+                  기존 규칙의 시각을 그대로 적어 "그 일정을 찾아 풀면 된다" 를 말한다.
+              */}
+              <Checkbox
+                checked={fixed && bundleFixedSlot === null}
+                onChange={(event) => setFixed(event.target.checked)}
+                disabled={createRun.isPending || bundleFixedSlot !== null}
+                label={
+                  bundleFixedSlot === null ? (
+                    <>
+                      매주 이 시간에 고정(고정팟){" "}
+                      <span className="text-ink-muted">
+                        · {describeFixedSlot(fixedSlotTimeOf(startsAt))}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      이미 고정팟{" "}
+                      <span className="text-ink-muted">
+                        · {describeFixedSlot(bundleFixedSlot)}
+                      </span>
+                    </>
+                  )
+                }
+              />
+              {bundleFixedSlot !== null ? (
+                <HelperText>
+                  이 묶음은 이미 매주 자동으로 잡힙니다. 이 칸은 이번 한 번만
+                  잡힙니다. 다른 시각으로 고정하려면 그 일정에서 먼저 고정
+                  해제를 해 주세요.
+                </HelperText>
+              ) : fixed ? (
+                <HelperText>
+                  다음 주부터 매주 같은 요일·시각에 자동으로 잡힙니다. 한 주만
+                  빠지려면 그 주 일정을 삭제하세요.
+                </HelperText>
+              ) : null}
             </section>
 
             {/*

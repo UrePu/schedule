@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
   ChevronDown,
+  PinOff,
   Trash2,
   TriangleAlert,
   Undo2,
@@ -33,6 +34,7 @@ import { getBossCycle } from "@/lib/boss-master";
 import { queryKeys } from "@/lib/query-keys";
 import { kstDayKey, kstMoment, minutesFromTimeText } from "@/lib/time/kst-wallclock";
 import { formatKst, getWeekKey } from "@/lib/time/week";
+import { shiftWeekKey } from "@/lib/time/week-key";
 import { cn } from "@/lib/utils";
 import type {
   PersonId,
@@ -43,6 +45,8 @@ import type {
 import {
   CLEAR_WONT_LINK_FIX,
   CLEAR_WONT_LINK_REASON,
+  type FixedSlotBrief,
+  type FixedSlotEndResponse,
   type ParticipantCharacterEdit,
   type RunCharacterCandidate,
   type TimetableParticipant,
@@ -51,11 +55,13 @@ import {
 
 import {
   changeRunParticipantCharacter,
+  endFixedSlot,
   removePartyRun,
   removePartyRuns,
   saveRunSignup,
   updatePartyRun,
 } from "../data";
+import { describeFixedSlot } from "../lib/fixed-slot";
 import type { DayRow } from "../lib/overlay-layout";
 import {
   participantAcrossRuns,
@@ -276,6 +282,31 @@ function removalMessage(deleted: number, cancelled: number): string {
   return `${String(total)}건 중 ${String(deleted)}건을 삭제하고, ${String(cancelled)}건은 클리어·드랍 기록이 있어 취소했습니다.`;
 }
 
+/**
+ * 고정 해제 결과를 한 문장으로(2026-12-08). **서버가 센 수**를 그대로 옮긴다 — 지운 것과 취소로
+ * 남긴 것은 다른 사실이고(수익 기록이 남느냐), 0건도 그대로 말한다.
+ */
+function unfixMessage(result: FixedSlotEndResponse): string {
+  const removed = result.deletedCount + result.cancelledCount;
+  const tail = "지난 일정과 클리어·드랍 기록은 그대로입니다.";
+  if (removed === 0) {
+    return `다음 주부터 자동으로 잡히지 않습니다. 지울 앞으로의 일정은 없었습니다. ${tail}`;
+  }
+  const cancelledText =
+    result.cancelledCount === 0
+      ? ""
+      : ` 그중 ${String(result.cancelledCount)}건은 클리어·드랍 기록이 있어 지우지 않고 취소로 남겼습니다.`;
+  return `다음 주부터 자동으로 잡히지 않습니다. 앞으로 잡혀 있던 일정 ${String(removed)}건을 치웠습니다.${cancelledText} ${tail}`;
+}
+
+/** 블록의 고정팟 규칙 — 활성 규칙이 만든 런이 하나라도 있으면 그 규칙(시간표 배지와 같은 판정). */
+function fixedSlotOf(runs: readonly TimetableRunAt[]): FixedSlotBrief | null {
+  for (const run of runs) {
+    if (run.fixedSlot !== null) return run.fixedSlot;
+  }
+  return null;
+}
+
 /** 런들이 걸친 주차 전부. 묶음은 목요일 초기화를 넘을 수 있다(수 23:40 ~ 목 00:20). */
 function weekKeysOf(runs: readonly TimetableRunAt[]): readonly WeekKey[] {
   return [...new Set(runs.map((run) => getWeekKey(run.scheduledAt)))];
@@ -319,6 +350,8 @@ export function RunDetailDialog({
   );
   const [characterNotice, setCharacterNotice] =
     useState<CharacterNotice | null>(null);
+  /** "고정 해제" 확인 패널이 열려 있는가(2026-12-08). 삭제 확인과 같은 모양 — 한 번만 묻는다. */
+  const [confirmingUnfix, setConfirmingUnfix] = useState(false);
 
   const blockKey = block?.key ?? null;
 
@@ -343,6 +376,8 @@ export function RunDetailDialog({
     setDurationNotice(null);
     setPickerParticipantId(null);
     setCharacterNotice(null);
+    // 다른 일정의 "고정 해제" 확인을 그대로 누르게 두면 안 된다(삭제 확인과 같은 이유).
+    setConfirmingUnfix(false);
   }
   /* 창을 닫았으면 지난 일이다. 같은 블록을 다시 열 때 옛 문구가 남아 있으면 안 된다. */
   if (blockKey === null && characterNotice !== null) setCharacterNotice(null);
@@ -432,6 +467,46 @@ export function RunDetailDialog({
         남은 보스가 그대로 있으므로 **창을 열어 둔다** — 연달아 손보는 흐름이 끊기지 않는다.
       */
       if (block === null || runIds.length >= block.runs.length) onClose();
+    },
+  });
+
+  /**
+   * **고정 해제**(2026-12-08) — 규칙을 끝내고, 그 규칙에 묶인 런 중 **첫 보스가 아직 시작하지
+   * 않은 회차**를 서버가 치운다(`endFixedSlot` 머리말). 지난 런과 기록은 남는다.
+   *
+   * ★ 무효화(§2.4 Rule 5 — 키를 **명시**한다):
+   *   · 서버가 돌려준 주차(치운 런이 있던 주) + **이번 주 · 다음 주**(자동 생성 창) + **이 블록의
+   *     주차**(배지가 사라져야 하는 지금 화면) — `invalidateRunChange` 가 그 주차마다
+   *     `runs.list` · `party.mine` · `runs.timetable` 을 날린다.
+   *   · `party.bundles(partyId)` · `party.myBundles()` — `/parties` 의 "고정 · 매주 …" 줄.
+   * ★ 결과와 상관없이 창을 닫는다. 지금 블록이 시작 전이었으면 함께 치워져 그릴 것이 없고,
+   *   지난 블록이면 배지만 사라진다 — 어느 쪽이든 토스트가 서버가 한 일을 말한다.
+   */
+  const unfix = useMutation({
+    mutationFn: (slotId: string) => endFixedSlot(slotId),
+    onSuccess: (result) => {
+      const thisWeek = getWeekKey(new Date());
+      invalidateRunChange(result.partyId, [
+        ...result.weekKeys,
+        thisWeek,
+        shiftWeekKey(thisWeek, 1),
+        ...(block === null ? [] : weekKeysOf(block.runs)),
+      ]);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.bundles(result.partyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.myBundles(),
+      });
+      setConfirmingUnfix(false);
+      toaster.notify({
+        tone: "success",
+        title: result.alreadyEnded
+          ? "이미 풀린 고정팟입니다"
+          : "고정을 풀었습니다",
+        description: unfixMessage(result),
+      });
+      onClose();
     },
   });
 
@@ -784,7 +859,11 @@ export function RunDetailDialog({
     setSignupStatus.isPending ||
     moveRuns.isPending ||
     changeDuration.isPending ||
-    changeCharacter.isPending;
+    changeCharacter.isPending ||
+    unfix.isPending;
+
+  /** 이 블록이 고정팟이면 그 규칙(활성일 때만 — `TimetableRun.fixedSlot` 머리말). */
+  const fixedSlot = fixedSlotOf(runs);
 
   /*
     ── 데려갈 캐릭터를 바꿀 수 있는가 ─────────────────────────────────────────
@@ -1254,6 +1333,48 @@ export function RunDetailDialog({
             <strong className="font-semibold">이 일정에 등록된 사람</strong>입니다.
           </p>
 
+          {/*
+            ── 고정팟 (2026-12-08) ───────────────────────────────────────────────
+            ★ 활성 규칙이 만든 블록에만 선다. "매주 목 21:00" 은 `describeFixedSlot` 하나가 적는다
+              (시간표 배지의 `title` 과 같은 문장).
+            ★ 해제는 **한 번 확인한다** — 파티 전원의 앞으로 일정이 함께 치워지므로 삭제와 같은 무게다.
+              확인 패널의 모양도 삭제 확인(`RemovalConfirm`)과 같다.
+          */}
+          {fixedSlot === null ? null : (
+            <Field label="고정팟">
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="flex items-center gap-1.5 text-body-sm text-ink">
+                    <span className="shrink-0 rounded-full bg-primary-subtle px-2 py-0.5 text-caption font-semibold text-primary">
+                      고정
+                    </span>
+                    고정팟 · {describeFixedSlot(fixedSlot)}
+                  </p>
+                  {canAct ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => setConfirmingUnfix(!confirmingUnfix)}
+                    >
+                      <PinOff aria-hidden size={16} />
+                      {confirmingUnfix ? "해제 취소" : "고정 해제"}
+                    </Button>
+                  ) : null}
+                </div>
+                {canAct && confirmingUnfix ? (
+                  <UnfixConfirm
+                    label={describeFixedSlot(fixedSlot)}
+                    isPending={unfix.isPending}
+                    errorMessage={unfix.error?.message ?? null}
+                    onCancel={() => setConfirmingUnfix(false)}
+                    onConfirm={() => unfix.mutate(fixedSlot.id)}
+                  />
+                ) : null}
+              </div>
+            </Field>
+          )}
+
           {/* ── 조치 ───────────────────────────────────────────────────────── */}
           {canAct ? (
             <Field label="조치">
@@ -1331,6 +1452,10 @@ export function RunDetailDialog({
                     빠집니다(일정은 남습니다).{" "}
                     <strong className="font-semibold">삭제</strong>는 파티 전원의
                     일정을 지웁니다.
+                    {/* 고정팟이면 "삭제 = 이 주만 쉬기" 다. 규칙을 끝내는 것은 위 `고정 해제` 다. */}
+                    {fixedSlot === null
+                      ? null
+                      : " 고정팟이면 이 주만 빠지고 다음 주는 그대로 잡힙니다."}
                   </HelperText>
                 )}
 
@@ -1467,6 +1592,7 @@ export function RunDetailDialog({
                 removalTarget.length === 0 ? null : (
                   <RemovalConfirm
                     target={removalTarget}
+                    isFixed={fixedSlot !== null}
                     startsAt={block.startsAt}
                     isPending={removeRuns.isPending}
                     errorMessage={removeRuns.error?.message ?? null}
@@ -1572,6 +1698,7 @@ function Field({
  */
 function RemovalConfirm({
   target,
+  isFixed,
   startsAt,
   isPending,
   errorMessage,
@@ -1579,6 +1706,8 @@ function RemovalConfirm({
   onConfirm,
 }: {
   readonly target: readonly TimetableRunAt[];
+  /** 고정팟 블록인가 — 그러면 "이 주만 빠진다" 를 함께 말한다(규칙은 그대로다). */
+  readonly isFixed: boolean;
   readonly startsAt: Date;
   readonly isPending: boolean;
   readonly errorMessage: string | null;
@@ -1621,6 +1750,13 @@ function RemovalConfirm({
           그대로입니다.
         </li>
         <li>되돌리는 화면은 없습니다. 다시 잡으려면 빈 칸을 눌러 주세요.</li>
+        {isFixed ? (
+          <li>
+            고정팟이면 <strong className="text-ink">이 주만 빠지고</strong>{" "}
+            다음 주는 그대로 잡힙니다. 매주 잡히는 것을 멈추려면 위의 고정 해제를
+            눌러 주세요.
+          </li>
+        ) : null}
       </ul>
       {errorMessage === null ? null : (
         <HelperText tone="error" role="alert">
@@ -1635,6 +1771,79 @@ function RemovalConfirm({
           disabled={isPending}
         >
           {isPending ? "지우는 중…" : "지웁니다"}
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={onCancel}
+          disabled={isPending}
+        >
+          그대로 둡니다
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 고정 해제 확인(2026-12-08) — 삭제 확인(`RemovalConfirm`)과 **같은 모양 · 같은 규칙**이다:
+ * "정말요?" 만 묻지 않고 **무엇이 사라지고 무엇이 남는지**를 먼저 말한다.
+ *
+ * ★ 지금 보는 일정이 시작 전인지 여기서 판단하지 않는다(렌더 중 `Date.now()` 는 순수하지 않다).
+ *   서버가 "첫 보스가 아직 시작하지 않은 회차" 를 판정하므로 문장도 그 조건을 그대로 적는다.
+ * ★ 치우는 대상은 **이 고정팟에 묶인 런 전부**다 — 서버가 다음 주부터 만든 것만이 아니라, 고정을
+ *   걸 때 이 창에서 손으로 잡은 **첫 주 런**도 규칙 id 가 찍혀 있다(`createFixedSlotForRuns`).
+ *   그래서 "자동으로 잡아 둔" 이라고 쓰지 않는다 — 첫 주가 아직 시작 전이면 그것도 지워진다.
+ */
+function UnfixConfirm({
+  label,
+  isPending,
+  errorMessage,
+  onCancel,
+  onConfirm,
+}: {
+  /** `매주 목 21:00` */
+  readonly label: string;
+  readonly isPending: boolean;
+  readonly errorMessage: string | null;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-error bg-background p-pad-md">
+      <p className="text-body-sm font-semibold text-ink">
+        고정팟({label})을 풉니다.
+      </p>
+      <ul className="flex list-disc flex-col gap-1 pl-5 text-body-sm text-ink-muted">
+        <li>
+          이 고정팟으로 잡힌 일정 중{" "}
+          <strong className="text-ink">아직 시작하지 않은 회차</strong>를 파티
+          전원의 시간표에서 지웁니다. 고정을 걸며 처음 잡은 일정과 이 일정도
+          시작 전이면 함께 지워집니다. 이미 시작한 회차는 남은 보스까지 그대로
+          둡니다.
+        </li>
+        <li>
+          <strong className="text-ink">이미 지난 일정과 기록은 그대로</strong>{" "}
+          남습니다. 클리어나 드랍이 기록된 일정은 지우지 않고 취소로 남깁니다.
+        </li>
+        <li>
+          다음 주부터 자동으로 잡히지 않습니다. 다시 고정하려면 빈 칸을 눌러
+          고정팟을 체크해 잡아 주세요.
+        </li>
+      </ul>
+      {errorMessage === null ? null : (
+        <HelperText tone="error" role="alert">
+          {errorMessage}
+        </HelperText>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          variant="destructive"
+          size="sm"
+          onClick={onConfirm}
+          disabled={isPending}
+        >
+          {isPending ? "푸는 중…" : "고정을 풉니다"}
         </Button>
         <Button
           variant="ghost"

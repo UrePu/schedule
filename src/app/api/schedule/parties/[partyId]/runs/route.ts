@@ -13,6 +13,11 @@ import type {
   ScheduledRunWire,
 } from "@/features/schedule/data/schedule-queries";
 import {
+  assertFixedSlotRegistrable,
+  createFixedSlotForRuns,
+  requireFixedSlotParticipants,
+} from "@/features/schedule/server/fixed-slots";
+import {
   createPartyRuns,
   fetchPartyRuns,
 } from "@/features/schedule/server/schedule-repo";
@@ -122,8 +127,12 @@ const createRunSchema = z
     characterId: characterIdSchema,
     note: z.string().max(500).nullable(),
     /**
-     * **고정팟** — 이번 주를 포함해 몇 주치를 같은 요일·시각으로 잡을 것인가
+     * **여러 주 반복** — 이번 주를 포함해 몇 주치를 같은 요일·시각으로 **행으로** 펼칠 것인가
      * (2026-08-19 발주자: *"매주 같은시간에 가는 파티도 있어"*).
+     *
+     * ⚠️ 2026-12-08 부터 **"고정팟" 은 이 값이 아니라 아래 `fixed` 다.** 이 입력은 API 에
+     *    남아 있지만 화면은 언제나 1 을 보낸다. `fixed` 와 함께 2 이상을 보내면 400 이다 —
+     *    규칙이 다음 주를 만들고 반복이 또 다음 주를 만들면 같은 주에 두 벌이 생긴다.
      *
      * 상한 8주는 임의가 아니라 **되돌리는 비용**에서 나왔다. 반복은 행으로 펼쳐지므로
      * 취소하려면 한 건씩 지워야 하고, 보스 4개 × 8주면 이미 32건이다.
@@ -147,6 +156,16 @@ const createRunSchema = z
      *    통과시키지 않는다.
      */
     bundleId: z.uuid("묶음 식별자 형식이 올바르지 않습니다.").optional(),
+    /**
+     * ★ **고정팟** (2026-12-08, 발주: *"고정팟 설정 기능좀 넣어줘"*).
+     *
+     * 참이면 이번 주 런을 만든 뒤 **규칙**(`party_fixed_slots`)을 저장한다. 다음 주부터는 매주
+     * 같은 요일·시각에 서버가 자동으로 잡는다(`server/fixed-slots.ts`). 행으로 몇 주치를
+     * 펼치는 `repeatWeeks` 와는 다른 길이다.
+     * ★ `bundleId` 가 **필수**다 — 규칙은 "이 묶음을 매주" 이고, 기본 묶음으로 떨어지면 묶음이
+     *   바뀌는 날 규칙이 가리키는 조합이 조용히 달라진다.
+     */
+    fixed: z.boolean({ error: "고정팟 형식이 올바르지 않습니다." }).optional(),
   })
   .refine(
     (value) =>
@@ -195,6 +214,44 @@ export async function POST(
     }
 
     /*
+      ── 고정팟의 전제 — **런을 만들기 전에** 다 확인한다 ───────────────────────
+      런이 만들어진 뒤에 거절하면 "실패" 라는 말과 함께 한 번짜리 일정이 남는다.
+      ★ 그 묶음에 **활성 고정팟이 이미 있으면 409**(2026-12-08 2라운드 D4) — 기존 규칙의 시각과
+        "먼저 고정 해제" 를 문장에 담는다(`assertFixedSlotRegistrable`). 등록 창도 체크를 막지만
+        낡은 화면 · 다른 기기에서 온 요청은 여기서 걸린다.
+      ★ 그 409 는 **구성원 · 묶음 확인 뒤에만** 나간다(3라운드 N10). 구성원이 아니면 403, 남의
+        묶음이면 400 — 고정 체크가 없는 요청이 `createPartyRuns` 에서 받는 것과 같은 응답이다.
+        먼저 409 를 답하면 아무 묶음 id 로 남의 파티의 고정 시각을 알아낼 수 있었다.
+      ★ **고른 참가자 ∩ 지금 구성원이 한 명 이상**이어야 한다(3라운드 N5 · 4라운드 R4). 규칙은 매주
+        "저장된 사람 ∩ 지금 구성원" 으로 잡는데, 그 교집합이 처음부터 비면 모든 주가 "고정한 구성원이
+        모두 떠나 있습니다" 로 건너뛰어진다 — 사실이 아닌 문장이다. **개수만 보면 우회된다**: 비구성원
+        id 하나를 보내면 개수는 1 이고 `createPartyRuns` 는 그 id 를 조용히 뺀다(R4). 그래서 지금
+        구성원과 교집합을 내고(`requireFixedSlotParticipants`), 규칙에도 그 교집합만 저장한다.
+        구성원 · 묶음 확인 **뒤에** 둔다 — 비구성원은 고정 체크가 없는 요청과 같은 403 을 받는다(N10).
+        그래도 런을 만들기 전이다.
+    */
+    const fixed = body.fixed === true;
+    const fixedBundleId = body.bundleId;
+    let fixedParticipantIds: readonly string[] = [];
+    if (fixed) {
+      if (fixedBundleId === undefined) {
+        throw ApiError.badRequest(
+          "고정팟은 보스 묶음을 골라야 잡을 수 있습니다. 일정표의 빈 칸에서 묶음을 골라 주세요.",
+        );
+      }
+      if ((body.repeatWeeks ?? 1) >= 2) {
+        throw ApiError.badRequest(
+          "고정팟과 여러 주 반복은 함께 쓸 수 없습니다. 고정팟은 다음 주부터 매주 자동으로 잡힙니다.",
+        );
+      }
+      await assertFixedSlotRegistrable(session.uid, partyId, fixedBundleId);
+      fixedParticipantIds = await requireFixedSlotParticipants(
+        partyId,
+        body.participantPersonIds,
+      );
+    }
+
+    /*
       배열이 오면 그대로, 단수만 오면 길이 1 배열로. **저장은 한 함수**를 지난다 —
       경로가 둘이면 "묶음일 때만 생기는 버그"가 반드시 나온다.
     */
@@ -206,9 +263,10 @@ export async function POST(
           : [body.bossDifficultyId];
 
     /*
-      ── 고정팟 ────────────────────────────────────────────────────────────────
-      반복은 **행으로 펼친다**(규칙 저장이 아니다 — `CreateRunBundleInput.repeatWeeks`
-      주석). 주차마다 `createPartyRuns` 를 그대로 부르므로 검증·번호 부여·알림이
+      ── 여러 주 반복(`repeatWeeks`) ─────────────────────────────────────────────
+      ⚠️ 2026-12-08 부터 화면의 "고정팟" 은 이 반복이 아니라 **규칙**이다(아래 `fixed` 단계).
+         이 반복은 API 입력으로만 남아 있다.
+      반복은 **행으로 펼친다**(`CreateRunBundleInput.repeatWeeks` 주석). 주차마다 `createPartyRuns` 를 그대로 부르므로 검증·번호 부여·알림이
       1주치와 **완전히 같은 경로**를 지난다. 반복 전용 분기를 만들면 "반복일 때만 나는
       버그"가 반드시 생긴다.
 
@@ -252,8 +310,63 @@ export async function POST(
     if (first === undefined) {
       throw ApiError.badRequest("등록할 보스를 하나 이상 선택해 주세요.");
     }
+
+    /*
+      ── 고정팟 — 이번 주 런이 생긴 **뒤에** 규칙을 저장한다 ─────────────────────
+      순서: 규칙 저장 → 이번 주 런에 규칙 id 찍기 → 창(이번 주 + 다음 주) 채우기.
+      ★ 규칙 저장이 실패해도 **201 이다.** 이번 주 런은 이미 만들어졌고, 500 을 주면 사용자가
+        다시 누르고 그 요청은 "이미 일정이 있습니다"(409)로 거절된다 — 무엇이 남았는지 아무도
+        말해 주지 않는다. 그래서 런은 그대로 돌려주고 `fixed.error` 로 "고정은 저장되지
+        않았다" 를 말한다(화면이 경고로 옮긴다). 위 사전 확인과 저장 사이에 같은 묶음의 다른
+        고정이 끼어들어 부분 유일 인덱스가 막은 경우(23505)도 여기로 온다 — 문장은 사전 확인과 같다.
+    */
+    let fixedSlotId: string | null = null;
+    let fixedResult: PartyRunResponse["fixed"] = null;
+    if (fixed && fixedBundleId !== undefined) {
+      try {
+        const created = await createFixedSlotForRuns(session.uid, {
+          partyId,
+          bundleId: fixedBundleId,
+          characterId: body.characterId,
+          scheduledAt,
+          participantPersonIds: fixedParticipantIds,
+          runs,
+        });
+        fixedSlotId = created.slotId;
+        fixedResult = {
+          createdWeekKeys: created.materialized.createdWeekKeys,
+          failedWeeks: created.materialized.failedWeeks.map((failure) => ({
+            weekKey: failure.weekKey,
+            reason: failure.reason,
+            retry: failure.retry,
+          })),
+          endedReason: created.materialized.endedReason,
+          error: null,
+        };
+      } catch (error) {
+        console.error(
+          "[api/schedule/parties/[partyId]/runs#POST] 고정팟 저장 실패:",
+          error instanceof Error ? `${error.name}: ${error.message}` : error,
+        );
+        fixedResult = {
+          createdWeekKeys: [],
+          failedWeeks: [],
+          endedReason: null,
+          error:
+            error instanceof ApiError && error.status < 500
+              ? error.message
+              : "이번 주 일정은 잡혔지만 고정팟은 저장하지 못했습니다. 일정을 지우고 다시 등록해 주세요.",
+        };
+      }
+    }
+
     return jsonOk<PartyRunResponse>(
-      { run: toWire(first), runs: runs.map(toWire) },
+      {
+        run: toWire(first),
+        runs: runs.map(toWire),
+        fixedSlotId,
+        fixed: fixedResult,
+      },
       201,
     );
   } catch (error) {

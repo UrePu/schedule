@@ -2359,6 +2359,103 @@ export type Database = {
           },
         ]
       }
+      party_fixed_slots: {
+        Row: {
+          anchor_week_key: string
+          boss_difficulty_ids: string[]
+          bundle_id: string
+          character_id: string | null
+          created_at: string
+          day_offset: number
+          ended_at: string | null
+          id: string
+          last_materialized_week_key: string
+          last_skip_reason: string | null
+          last_skipped_week_key: string | null
+          owner_user_id: string
+          participant_person_ids: string[]
+          party_id: string
+          start_minute: number
+        }
+        Insert: {
+          anchor_week_key: string
+          boss_difficulty_ids: string[]
+          bundle_id: string
+          character_id?: string | null
+          created_at?: string
+          day_offset: number
+          ended_at?: string | null
+          id?: string
+          last_materialized_week_key: string
+          last_skip_reason?: string | null
+          last_skipped_week_key?: string | null
+          owner_user_id: string
+          participant_person_ids?: string[]
+          party_id: string
+          start_minute: number
+        }
+        Update: {
+          anchor_week_key?: string
+          boss_difficulty_ids?: string[]
+          bundle_id?: string
+          character_id?: string | null
+          created_at?: string
+          day_offset?: number
+          ended_at?: string | null
+          id?: string
+          last_materialized_week_key?: string
+          last_skip_reason?: string | null
+          last_skipped_week_key?: string | null
+          owner_user_id?: string
+          participant_person_ids?: string[]
+          party_id?: string
+          start_minute?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "party_fixed_slots_bundle_id_fkey"
+            columns: ["bundle_id"]
+            isOneToOne: false
+            referencedRelation: "party_bundles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_fixed_slots_character_id_fkey"
+            columns: ["character_id"]
+            isOneToOne: false
+            referencedRelation: "characters"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_fixed_slots_owner_user_id_fkey"
+            columns: ["owner_user_id"]
+            isOneToOne: false
+            referencedRelation: "app_users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_fixed_slots_party_id_fkey"
+            columns: ["party_id"]
+            isOneToOne: false
+            referencedRelation: "parties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_fixed_slots_party_id_fkey"
+            columns: ["party_id"]
+            isOneToOne: false
+            referencedRelation: "v_public_party_board"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_fixed_slots_party_id_fkey"
+            columns: ["party_id"]
+            isOneToOne: false
+            referencedRelation: "v_public_party_runs"
+            referencedColumns: ["party_id"]
+          },
+        ]
+      }
       party_participants: {
         Row: {
           character_id: string | null
@@ -2533,6 +2630,8 @@ export type Database = {
           created_by_participant_id: string | null
           duration_minutes: number
           entry_party_size: number | null
+          fixed_occurrence_week_key: string | null
+          fixed_slot_id: string | null
           id: string
           note: string | null
           party_id: string
@@ -2552,6 +2651,8 @@ export type Database = {
           created_by_participant_id?: string | null
           duration_minutes?: number
           entry_party_size?: number | null
+          fixed_occurrence_week_key?: string | null
+          fixed_slot_id?: string | null
           id?: string
           note?: string | null
           party_id: string
@@ -2571,6 +2672,8 @@ export type Database = {
           created_by_participant_id?: string | null
           duration_minutes?: number
           entry_party_size?: number | null
+          fixed_occurrence_week_key?: string | null
+          fixed_slot_id?: string | null
           id?: string
           note?: string | null
           party_id?: string
@@ -2615,6 +2718,13 @@ export type Database = {
             columns: ["created_by_participant_id"]
             isOneToOne: false
             referencedRelation: "party_participants"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "party_runs_fixed_slot_id_fkey"
+            columns: ["fixed_slot_id"]
+            isOneToOne: false
+            referencedRelation: "party_fixed_slots"
             referencedColumns: ["id"]
           },
           {

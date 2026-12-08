@@ -1471,9 +1471,97 @@ erDiagram
 | `entry_party_size` | integer | 1~24 | **입장 시점 실제 인원.** 기본값은 등록 참가자 수, 사용자 수정 가능. 클리어가 이 값을 스냅샷 |
 | `run_no` | smallint | not null, **unique (party_id, run_no)**, ≥1 | **파티 안 일정 번호.** 주차를 넣지 않아 일정을 미뤄도 번호가 안 변한다 |
 | `week_key` | text | **생성 컬럼** `week_key(coalesce(scheduled_at, created_at))` | |
+| `fixed_slot_id` | uuid | nullable, **FK** → party_fixed_slots, **set null** | **이 런을 만든 고정팟 규칙**(2026-12-08, 마이그레이션 `20261208120000`). 한 번 잡은 일정은 null. **anon/authenticated 에 GRANT 하지 않는다**(공개 시간표에 필요 없다 — 컬럼 단위 GRANT 라 새 컬럼은 기본 비공개). 규칙이 지워지면 null 로 풀려 런은 한 번짜리로 남는다 |
+| `fixed_occurrence_week_key` | text | nullable, `YYYY-Www` | **고정팟 회차**(2026-12-08 4라운드) — 이 런이 **어느 주의 규칙 시각으로 잡혔나**. 앱이 런을 만들 때 `fixed_slot_id` 와 **함께** 찍는다(자동 생성 = 그 주, 등록 창이 고정을 건 첫 주 = `anchor_week_key`). **사람이 런을 옮겨도 바뀌지 않는다** — 일정 수정 경로는 이 컬럼을 쓰지 않는다. 해제 · 치우기는 이 값만 본다(아래 "회차"). 공개면 비공개(`fixed_slot_id` 와 같음). 규칙이 지워져 `fixed_slot_id` 가 null 로 풀려도 남는다 |
 
-제약: `confirmed` 면 `scheduled_at` 필수
-인덱스: `party_runs_party_week_idx (party_id, week_key, scheduled_at)`, `party_runs_upcoming_idx`, `party_runs_boss_idx`
+제약: `confirmed` 면 `scheduled_at` 필수 · `party_runs_fixed_occurrence_week_key_shape`(비었거나 `YYYY-Www`) · `party_runs_fixed_occurrence_pair`(`fixed_slot_id is null or fixed_occurrence_week_key is not null` — 규칙에 묶인 런에는 회차 키가 반드시 있다. 반대 방향은 요구하지 않는다)
+인덱스: `party_runs_party_week_idx (party_id, week_key, scheduled_at)`, `party_runs_upcoming_idx`, `party_runs_boss_idx`, `party_runs_fixed_slot_occurrence_idx (fixed_slot_id, fixed_occurrence_week_key) where fixed_slot_id is not null`(4라운드 — 해제 · 치우기의 키 조회와 FK `set null` 이 함께 쓴다; 예전 단일 열 `party_runs_fixed_slot_idx` 를 대신한다)
+
+#### 🔒 `party_fixed_slots` — 고정팟 규칙 (2026-12-08)
+
+발주 지시: *"고정팟 설정 기능좀 넣어줘"*. "이 묶음을 매주 같은 요일·같은 시각에" 라는 **규칙**이다. 런은 규칙이
+아니라 **행으로** 만들어진다 — 서버가 창(이번 주 + 다음 주)을 채우며 매주 `createPartyRuns` 로 하나씩 만든다
+(`src/features/schedule/server/fixed-slots.ts`, 판단부 `src/features/schedule/lib/fixed-slot.ts`). 그래서 한 주만
+빠지는 것은 **그 주 런을 지우는 것**이고, 지운 주는 다시 만들어지지 않는다(포인터가 이미 지나갔다).
+
+| 컬럼 | 타입 | 제약 | 설명 |
+|---|---|---|---|
+| `id` | uuid | **PK** | |
+| `party_id` | uuid | **FK** → parties, cascade | |
+| `bundle_id` | uuid | **FK** → party_bundles, cascade | 매주 도는 조합. **묶음당 활성 규칙 하나**(아래 부분 유일 인덱스). 묶음이 보관되면 규칙이 끝난다(`ended_at`) |
+| `owner_user_id` | uuid | **FK** → app_users, cascade | 규칙을 건 사람 = 자동 생성 런의 등록자. 이 사람이 파티에 없는 주는 **그 주만 건너뛴다**("만든 사람이 파티를 떠나 있습니다…" 기록) — 규칙은 끝나지 않고, 다시 들어오면 다음 회차부터 이어진다(3라운드 N2) |
+| `character_id` | uuid | nullable, **FK** → characters, set null | 등록 때 데려간 캐릭터 — **폴백**이다. 매주 등록 창과 같은 규칙(묶음 지정 → 파티 기본값 → 본캐, 추적 밖이면 첫 추적 캐릭터)으로 **다시 정하고**, 이 값은 조회는 성공했는데 묶음·파티·본캐가 모두 비었을 때만 쓴다. **조회가 실패한 주는 일시 실패**(포인터를 되돌려 다음 시간에 다시 — 3라운드 N4; 예전에는 실패를 "없음" 으로 접어 틀린 캐릭터로 잡았다). 추적 캐릭터가 하나도 없으면 그 주만 건너뛴다(규칙은 산다) |
+| `day_offset` | smallint | 0~6 | **KST 목요일 00:00 기준** 날 수(목=0 … 수=6). ISO 요일이 아니다 |
+| `start_minute` | smallint | 0~1439 | 그날 KST 00:00 으로부터의 분 |
+| `boss_difficulty_ids` | text[] | 1~24개 | 등록 순서 그대로. 매주 이 순서로 연달아 깐다(끝난 시즌 보스는 빼고) |
+| `participant_person_ids` | uuid[] | ≤24, default `{}` | 가는 사람. 매주 **지금 구성원과의 교집합**만 참가로 넣고 입장 인원도 그 수다. 교집합이 빈 주는 건너뛴다(규칙은 산다). 등록 라우트가 `fixed` 일 때 **고른 사람 ∩ 지금 구성원이 한 명 이상**을 요구하고(3라운드 N5 · 4라운드 R4 — 400, 개수만 보면 비구성원 id 로 우회됐다), 저장도 **그 교집합만** 한다 |
+| `anchor_week_key` | text | `YYYY-Www` | 처음 건 주 |
+| `last_materialized_week_key` | text | `YYYY-Www`, ≥ anchor | **포인터.** 여기까지는 처리했다(만들었거나 건너뛰었다). 비교-교체로만 옮긴다 |
+| `last_skipped_week_key` | text | nullable, `YYYY-Www` | **2라운드.** 마지막으로 **만들지 못한** 회차의 주차 키(영구 건너뜀 또는 일시 실패). `last_skip_reason` 과 짝(둘 다 차거나 둘 다 빈다 — CHECK). 칸이 하나라 마지막 것만 남는다(N9 — 수용) |
+| `last_skip_reason` | text | nullable, 1~300자 | 그 이유 — **고정팟 전용 문장**(3라운드 N6 · 4라운드 R5, `fixedSlotSkipReasonOf`). 문장은 **무엇이 일어났고 사람이 할 수 있는 것** 만 말하고 "자동으로 잡지 못했다" 는 다시 말하지 않는다(경고 줄 머리 · 토스트 설명이 이미 한다): 겹침 "그 시각에 이미 다른 일정(12/16 21:00 흑련)이 있습니다. 필요하면 다른 시각에 직접 잡아 주세요."(원문의 겹침 대상은 살린다) · 만든 사람/구성원 이탈 · "만든 사람에게 추적 중인 캐릭터가 없습니다…" · 일시 실패면 "일시적인 오류가 났습니다. 매시 다시 시도합니다." · 되돌리기에 진 일시 실패면 "일시적인 오류가 났고, 이 회차는 다시 시도하지 않습니다…"(N7). 수동 등록의 "옮겨 주세요" · "다시 시도해 주세요" · "새로 불러와 주세요" 는 그대로 적지 않는다(이뤄지지 않을 약속). 앱이 **코드 포인트** 300개로 자른다 |
+| `ended_at` | timestamptz | nullable | 해제·자동 종료 시각(자동 종료 사유는 파티 보관 · 묶음 보관 · 남은 보스 없음 셋뿐). 끝난 규칙의 과거 런은 `fixed_slot_id` 가 남아도 배지가 없다 |
+| `created_at` | timestamptz | default now() | |
+
+CHECK: `_last_skip_week_shape`(형식) · `_last_skip_reason_length`(1~300) · `_last_skip_pair`(짝) — 마이그레이션의 자기검증 블록이 셋 다 거부되는지 본다.
+
+인덱스: `party_fixed_slots_party_idx`, `party_fixed_slots_active_pointer_idx (last_materialized_week_key) where ended_at is null`(매시 크론의 "할 일" 조회),
+**`party_fixed_slots_bundle_active_uidx` — UNIQUE `(bundle_id) where ended_at is null`**(2라운드 — 예전 비유일 `_bundle_active_idx` 를 대신한다; `/parties` 묶음 줄 조회도 이것을 쓴다), `party_fixed_slots_owner_idx`, `party_fixed_slots_character_idx`
+
+규칙:
+- **주 경계는 KST 목 00:00** 이고 주차 키는 0 채움이라 문자열 비교가 시간 순서와 같다(크론이 `last_materialized_week_key < 이번 주+1` 로 찾는다).
+- **점유 먼저, 생성은 그다음** — `update … set last_materialized_week_key = 다음 where last_materialized_week_key = 지금 and ended_at is null`
+  이 1행을 돌려준 쪽만 만든다. 크론과 등록 직후 호출이 겹쳐도 한 주는 한 번만 만들어진다.
+- 시각이 이미 지난 주는 **만들지 않고 포인터만 옮긴다**.
+- **회차 = 런에 저장된 값**(`party_runs.fixed_occurrence_week_key`, 4라운드). 런을 만들 때 찍고(자동 생성 = 그 주, 고정을 건 첫 주 =
+  `anchor_week_key`), **사람이 런을 옮겨도 회차는 바뀌지 않는다.** 해제 · 실패한 생성의 치우기 · 해제와 경합한 생성의 치우기 · 만들기 직전의
+  사전 치우기가 **전부 이 값만** 본다 — 시각에서 회차를 계산하는 함수는 없다(`fixedSlotOccurrenceWeekKey` · `fixedSlotOccurrenceRange` 삭제).
+  ⚠️ 계산하던 판정은 세 번 틀렸다: 주차 키로 묶으면 수 23:30 묶음이 목 00:00 에서 갈렸고(D1), 내림이면 10분 앞당긴 첫 보스가 앞 회차로
+  떨어졌고(N1), 반올림 ±3.5일이면 같은 주 안에서 5일 옮긴 블록이 옆 회차로 묶여 다음 회차 생성의 치우기가 **사람이 옮겨 둔 블록을
+  지우고**(R1) 해제가 다음 주 블록을 남겼다(R2). 옮긴 시각에서 원래 회차를 되짚는 식은 어느 폭이든 그보다 크게 옮기면 틀린다.
+- **만들기 직전에 그 회차 키의 남은 런을 먼저 치운다**(사전 치우기, 4라운드 R3 — 키 조회 1번, 대개 0건). 점유에 성공했다 = 그 주는 아직
+  만들어진 적이 없다 = 그 키를 가진 런은 앞선 시도의 잔해뿐이다. 남겨 두면 자기 잔해와 겹쳐 409 가 나고 그 주가 거짓 "이미 다른 일정"
+  으로 영영 빠졌다. 사전 치우기가 실패하면 그 시간은 만들지 않는다(일시 실패).
+- **한 주 만들기가 실패하면** 실패의 종류로 갈린다:
+  - **영구 실패**(4xx — 409 겹침 · 추적 해제 · 데려갈 캐릭터 없음 · 만든 사람/고정한 구성원이 파티에 없음) → **치우지 않고** 그 주만
+    건너뛴다(포인터 전진). `createPartyRuns` 의 4xx 는 전부 첫 INSERT 보다 앞에서 나므로 치울 런이 없다(4라운드 R1 — 예전에는 여기서도
+    치웠다). `last_skip*` 에 고정팟 전용 문장으로 적는다(위 `last_skip_reason`).
+  - **일시 실패**(그 밖 — 5xx · 연결 오류 · 캐릭터 지정 조회 실패) → 순서는 **치우기(회차 키) → 되돌리기 → 기록**(3라운드 N7). 포인터를
+    비교-교체로 **되돌리고**(`from = 그 주`, `to = 직전 값`, `ended_at is null`), 그 **결과를 보고** 적는다 — 되돌렸으면 "매시 다시
+    시도합니다"(다음 시간 크론이 다시 시도), 다른 호출이 포인터를 이미 넘겨 졌으면 "일시적인 오류가 났고, 이 회차는 다시 시도하지
+    않습니다"(그 주는 다시 시도되지 않는다). "다시 시도" 기록은 **포인터가 아직 그 주 앞일 때만** 적힌다 — 그 사이 다른 호출이 그 주를 다시
+    점유했으면 그쪽의 결과가 말한다. 성공한 호출은 **그 주의 기록을 언제나** 지운다.
+    ⚠️ 점유와 되돌리기 사이에서 함수가 강제 종료되면(Vercel 시간 초과) 그 주는 빠진다 — 수용.
+    ⚠️ DB 가 통째로 끊겨 치우기 · 되돌리기 · 기록이 모두 실패하면 반쪽 묶음이 남고 그 주는 다시 시도되지 않는다(사전 치우기도 닿지
+    않는다) — 수용. 남은 런은 시간표에 보이고 구성원이 지울 수 있다. 되돌리기만 들어갔다면 다음 시간의 사전 치우기가 회수한다.
+    ⚠️ 결정적인 5xx 도 일시로 분류돼 그 회차가 지날 때까지 매시 다시 시도한다. 회차가 지나면 "지난 주는 넘긴다" 가 끝을 내므로
+    주가 쌓이지 않는다 — 수용(3라운드 N8).
+  - 기록은 **읽은 값을 조건으로 건 비교-교체**로만 쓰고, **더 뒤 회차의 기록은 덮지 않는다**(같은 회차의 더 늦은 판단은 덮는다).
+  - 기록을 지우는 때: 성공 중 **그 주를 다시 만들었을 때**(재시도 성공) 또는 **기록된 회차 시각이 지난 뒤**. 아직 앞에 있는 회차의
+    기록은 다른 주가 만들어져도 남긴다(목 00:50 에 다음 주가 만들어지며 이번 주 경고가 그 날짜 전에 사라지지 않게). 지우기는
+    `where last_skipped_week_key = 읽은 값` 비교-교체라, 그 사이 다른 호출이 적은 새 기록은 남는다.
+  - `/parties` 묶음 줄은 기록된 주가 **이번 주 이상**일 때 "M/d 자동으로 잡지 못함 — 사유" 를 경고 한 줄로 그린다. 칸이 하나라 마지막 기록만 보인다.
+- **규칙을 끝내는 사유**(`FixedSlotEndReason`)는 셋뿐이다: `party_archived` · `bundle_archived` · `no_bosses`(남은 보스가 끝난
+  시즌 보스뿐). 되돌아오지 않는 사실이라 건너뛰기를 되풀이하는 대신 닫는다.
+  **사람 쪽 사정은 끝내지 않는다**(3라운드 N2): 만든 사람 이탈(`owner_left`) · 고정한 구성원 전원 이탈(`no_participants`)은 그 주만
+  건너뛰고 사유를 적는다 — 다시 들어오면 같은 사람 id 라 다음 회차부터 이어지고, 그만두려면 구성원이 "고정 해제" 를 누른다.
+  구성원은 만들 때 그 파티 하나만 읽는다(사람 구성원 ≤ 24 + 게스트 — 수십 행 규모).
+  매시 크론이 **할 일이 없는 규칙까지 전부** 살아 있는지 본다 — 쿼리는 활성 규칙 1 + 파티 1 + 묶음 1 = **3번**, 규칙 수와 무관
+  (예전의 여러 파티 참가자 조회는 지웠다 — 행 상한에 잘린 행이 멀쩡한 규칙을 끝낼 수 있었다, N3).
+  **이미 만들어 둔 런은 남긴다**(실제로 잡힌 일정이고 구성원이 지울 수 있다). 시작 전 회차를 치우는 것은 사람이 누른 "고정 해제" 하나뿐이다.
+- **한 묶음에 활성 규칙 하나**: 등록 라우트가 런을 만들기 **전에** 확인해 409("이미 고정팟(매주 …)이 걸려 있습니다 … 먼저 고정 해제")로
+  거절하고, 확인과 저장 사이 경합은 부분 유일 인덱스의 23505 를 같은 문장으로 옮긴다(그때 이번 주 런은 한 번짜리로 남는다).
+  그 409 는 **구성원 확인(403) · 묶음 확인(400) 뒤에만** 나간다(`assertFixedSlotRegistrable`, 3라운드 N10) — 남의 파티 · 남의 묶음이면
+  고정 체크가 없는 요청과 같은 응답이라, 아무 묶음 id 로 남의 고정 시각을 알아낼 수 없다.
+- 해제(`DELETE /api/schedule/fixed-slots/{id}`, 파티 구성원 누구나)는 `ended_at` 을 찍고, **첫 보스가 아직 시작하지 않은 회차**의 그 규칙
+  런을 `removePartyRuns` 로 치운다(클리어·드랍이 붙은 런은 취소로 남는다). 고정을 걸며 손으로 잡은 첫 주 런도 대상이다. 조회는
+  `fixed_slot_id = 규칙 AND fixed_occurrence_week_key >= 지난 주차 키` 이고, **회차 키별로** "그 회차의 가장 이른 시작 > 지금" 인 회차만
+  통째로 치운다 — 늦춰 옮겨 이미 돈 블록은 남고, 그 뒤 회차는 통째로 치워진다(R2). 하한이 지난 주차인 이유는 수 23:30 회차를 목 00:10 에
+  풀 때 지금 회차(키 = 지난 주차)의 첫 보스를 봐야 하기 때문이다. 지난 런과 기록은 그대로다. 자동 생성의 치우기와
+  같은 런을 동시에 지워도 견딘다(청크마다 남은 id 를 다시 고르고, 404 면 목록이 줄었을 때만 이어 간다).
+- 자동 생성은 매시 크론(`/api/cron/sync`)의 **응답 뒤 별도 단계**(`after`)와 등록 직후 한 번이다. 동기화와 오류가 섞이지 않는다
+  (같은 함수 시간을 나눠 쓴다 — 마감은 사실상 45초 − 동기화 시간). ⚠️ 동기화가 45초를 다 쓴 시간에는 고정팟 단계가 **통째로
+  건너뛰어진다**(수용 — 창이 이번 주 + 다음 주라 한 시간 늦어도 다음 주 런은 제때 잡히고, 지난 회차는 넘어갈 뿐 쌓이지 않는다).
+  등록 응답의 `fixed.endedReason` 은 등록 직후 규칙이 끝났을 때의 이유다(3라운드 N5 — 화면이 "매주 자동으로 잡힙니다" 대신 그 사실을 말한다).
 
 #### 🌐 `run_signups` — 참여 의사 + **분배 비율**
 
@@ -1914,6 +2002,11 @@ SECURITY DEFINER, `set search_path = public, pg_temp`. **실행 권한은 servic
 | `party_room_numbers` | 〃 | 〃 |
 | `nexon_unmapped_contents` | 〃 | 〃 |
 | `character_boss_plans` | 〃 | 〃 |
+| `party_fixed_slots` | `party_fixed_slots_no_public_{select,insert,update,delete}`: 네 동작 각각 `using(false)` / `with check(false)` + `REVOKE ALL` (2026-12-08) | `party_fixed_slots_service_role_all` |
+
+> `party_fixed_slots` 는 **service_role 전용**이다. 이 저장소의 `auth.uid()` 는 언제나 null 이라 "파티 구성원만" 을 RLS 로
+> 판정할 함수가 없고(구성원 판정은 Route Handler 의 `requirePartyMembership`), 공개 화면이 읽을 이유도 없다 — 만든 사람 ·
+> 캐릭터 · 참가자 id 가 들어 있다. 시간표·`/parties` 는 서버가 읽어 화면 타입(`FixedSlotBrief`)으로만 내보낸다.
 
 > `run_drops` / `run_drop_shares` 는 **금전 정보**이므로 공개 파티라 해도 노출하지 않는다.
 > 반면 `run_signups.share_bp`(비율)는 공개 파티에서 열람 가능하다 — 금액이 아니라 모집 조건에 가깝다.

@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { handleRouteError, jsonOk } from "@/features/auth/server/http";
 import { CRON_SLOTS, runNightlySync } from "@/features/boss-plans/server/nightly-sync";
 import { runExpDailyFill } from "@/features/characters/server/exp-daily-fill";
+import { materializeDueFixedSlots } from "@/features/schedule/server/fixed-slots";
 import { getAdminDb } from "@/lib/supabase/admin-db";
 import type {
   CronSlot,
@@ -48,6 +49,19 @@ export const dynamic = "force-dynamic";
  */
 export const maxDuration = 60;
 
+/**
+ * 고정팟 자동 생성이 **새 규칙을 시작하지 않는** 시각(요청 시작 기준).
+ * `maxDuration`(60초) 안에서 마지막 규칙의 `createPartyRuns` 왕복이 끝날 여유를 둔다.
+ * 남은 규칙은 포인터가 그대로라 다음 시간에 이어진다.
+ *
+ * ⚠️ `after` 콜백은 **응답이 나간 뒤에야** 시작한다. 응답은 동기화(`runNightlySync`)가 끝나야
+ *    나가므로, 고정팟이 실제로 쓰는 시간은 **"45초 − 동기화에 걸린 시간"** 이다. 동기화가 45초를
+ *    넘긴 시간에는 고정팟이 규칙 하나도 시작하지 못하고(`timedOut`) 다음 시간으로 넘어간다 — 포인터가
+ *    그대로라 잃는 주는 없다(다음 시간에도 그 주의 시각이 지나지 않았다면). 이 건너뜀은 **수용한
+ *    것**이다(3라운드): 창이 이번 주 + 다음 주라 한 시간 늦어도 다음 주 런은 제때 잡힌다.
+ */
+const FIXED_SLOT_START_DEADLINE_MS = 45_000;
+
 function isAuthorized(request: Request): boolean {
   const secret = process.env.CRON_SECRET;
   if (secret === undefined || secret === "") return false;
@@ -74,6 +88,47 @@ export async function GET(request: Request): Promise<Response> {
 
     const startedAt = Date.now();
     const now = new Date(startedAt);
+
+    /*
+      ★ **고정팟 자동 생성**(2026-12-08 — `features/schedule/server/fixed-slots.ts`)도 응답 **뒤에**
+        도는 별도 단계다. 동기화 결과 · 응답 코드에 아무 영향을 주지 않는다.
+      ★ 동기화 **앞에서** 등록한다. `after` 는 응답이 실패해도 실행되므로, 동기화가 던져도 이번
+        시간의 고정팟은 만들어진다. 아래 "동기화와 무관" 은 **오류 격리**를 말한다 — 한쪽의 실패가
+        다른 쪽을 막지 않는다. **시간은 공유한다**: `after` 는 동기화 응답 뒤에 시작하므로 고정팟의
+        실제 예산은 "45초 − 동기화 시간" 이다(`FIXED_SLOT_START_DEADLINE_MS` 주석).
+      ★ `materializeDueFixedSlots` 는 던지지 않지만, 등록 자체와 콜백을 한 번 더 감싼다(위 경험치
+        채우기와 같은 규약). 할 일이 없는 시간에도 **활성 규칙 전부가 살아 있는지** 본다(파티·묶음
+        보관 · 남은 보스 없음 → 종료. 사람의 이탈은 그 주의 건너뛰기라 여기서 보지 않는다) — 쿼리는
+        규칙 수와 무관하게 세 번이다(그 함수 머리말).
+    */
+    try {
+      after(async () => {
+        try {
+          const fixed = await materializeDueFixedSlots(
+            now,
+            startedAt + FIXED_SLOT_START_DEADLINE_MS,
+          );
+          if (fixed.scanned > 0 || fixed.ended > 0 || fixed.timedOut) {
+            console.info(
+              `[cron/sync] 고정팟 · 활성 ${String(fixed.checked)} · 대상 ${String(fixed.scanned)} · ` +
+                `만든 주 ${String(fixed.createdWeeks)} · 런 ${String(fixed.createdRuns)} · ` +
+                `지난 주 건너뜀 ${String(fixed.skippedPastWeeks)} · 실패 주 ${String(fixed.failedWeeks)} · ` +
+                `재시도 주 ${String(fixed.retryWeeks)} · 종료 ${String(fixed.ended)} · ` +
+                `경합 ${String(fixed.lostRaces)}${fixed.timedOut ? " · 시간 초과(다음 시간에 이어짐)" : ""}`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[cron/sync] 고정팟 자동 생성 실패(동기화와 무관): ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      });
+    } catch (error) {
+      console.warn(
+        `[cron/sync] 고정팟 자동 생성 등록 실패(동기화와 무관): ${error instanceof Error ? error.name : "unknown"}`,
+      );
+    }
+
     const summary = await runNightlySync(now, slot);
 
     /*

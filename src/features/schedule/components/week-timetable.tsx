@@ -25,8 +25,12 @@ import {
   type TimetableBlock,
 } from "@/features/schedule/lib/timetable-layout";
 import { usePostRunSync } from "@/features/schedule/lib/use-post-run-sync";
-import { CLEAR_WONT_LINK_REASON } from "@/features/schedule/types";
+import {
+  CLEAR_WONT_LINK_REASON,
+  type FixedSlotBrief,
+} from "@/features/schedule/types";
 
+import { describeFixedSlot } from "../lib/fixed-slot";
 import { isRunDone } from "../lib/timetable-layout";
 import { RunDetailDialog } from "./run-detail-dialog";
 import { TimetableRefreshButton } from "./timetable-refresh-button";
@@ -373,6 +377,42 @@ const SLOT_MINUTES = 10;
 
 /** 이미 깬 캐릭터로 잡힌 보스의 짧은 말. 툴팁과 낭독기가 같은 말을 쓴다. */
 const ALREADY_CLEARED_LABEL = "이미 깬 캐릭터";
+
+/**
+ * 블록의 고정팟 규칙(2026-12-08) — 블록 안 런 중 **활성 규칙이 만든 것**이 있으면 그 규칙.
+ *
+ * 블록은 같은 묶음의 이어 도는 런이라 규칙도 보통 하나다. 사람이 고정 런 옆에 같은 묶음의
+ * 한 번짜리 런을 붙여 잡았으면 섞일 수 있는데, 그때도 "이 시간에는 매주 잡히는 것이 있다" 는
+ * 참이므로 배지를 단다.
+ */
+function blockFixedSlot(block: TimetableBlock): FixedSlotBrief | null {
+  for (const run of block.runs) {
+    if (run.fixedSlot !== null) return run.fixedSlot;
+  }
+  return null;
+}
+
+/** `title` · `sr-only` 에 붙는 고정팟 문장. 배지는 `md` 이상에서만 보이므로 말로도 싣는다. */
+function fixedSlotNote(block: TimetableBlock): string {
+  const slot = blockFixedSlot(block);
+  return slot === null ? "" : ` · 고정팟 ${describeFixedSlot(slot)}`;
+}
+
+/**
+ * **"고정" 알약 배지**(2026-12-08). 이 블록이 매주 같은 시각에 자동으로 잡히는 고정팟이다.
+ *
+ * ★ `primary-subtle` 면 + `primary` 글자 — 상태(주의·실패)가 아니라 **속성**이라 주황·빨강을
+ *   쓰지 않는다(§4). `primary` / `primary-subtle` 대비는 밝은 5.62 · 어두운 5.07(2026-12-08 실측 계산 —
+ *   #4f46e5/#eef2ff · #8b85f5/#22203a). 11px 굵은 글자라 AA 4.5 를 기준으로 봤다.
+ * ★ 글자 크기는 `text-overline` — 배지라서 허용되는 크기다(§4 "문장은 14px 이상").
+ */
+function FixedSlotPill() {
+  return (
+    <span className="shrink-0 rounded-full bg-primary-subtle px-1.5 text-overline font-semibold leading-tight text-primary">
+      고정
+    </span>
+  );
+}
 
 /**
  * 블록 `title` · `sr-only` 뒤에 붙는 문장. 표식은 얼굴 위의 작은 삼각형뿐이라, 어느 보스인지까지
@@ -1264,7 +1304,7 @@ function StaticRunBlock({
   */
   const full = `${timeText} · ${bossNames.join(" ")} · ${block.partyName} · ${characterText}${
     block.clearWontLink ? ` · ${CLEAR_WONT_LINK_REASON}` : ""
-  }${alreadyClearedNote(block)}`;
+  }${alreadyClearedNote(block)}${fixedSlotNote(block)}`;
 
   const difficulty = block.runs[0]?.difficulty ?? "normal";
 
@@ -1330,6 +1370,7 @@ function StaticRunBlock({
         block.runs.some((run) => run.clearedAt === null && run.characterAlreadyCleared) ? (
           <TriangleAlert aria-hidden size={12} className="shrink-0 text-tertiary" />
         ) : null}
+        {blockFixedSlot(block) === null ? null : <FixedSlotPill />}
         <span className="truncate">
           {block.partyName} · {characterText}
         </span>
@@ -1516,7 +1557,7 @@ function RunBlock({
   // 경고는 `title`·`sr-only` 에도 실린다 — `StaticRunBlock` 의 같은 자리와 같은 이유다.
   const full = `${timeText} · ${bossNames.join(" ")} · ${block.partyName} · ${characterText}${
     block.clearWontLink ? ` · ${CLEAR_WONT_LINK_REASON}` : ""
-  }${alreadyClearedNote(block)}`;
+  }${alreadyClearedNote(block)}${fixedSlotNote(block)}`;
 
   const difficulty = block.runs[0]?.difficulty ?? "normal";
   const runCount = Math.max(block.runs.length, 1);
@@ -1692,11 +1733,19 @@ function RunBlock({
         >
           {bossNames.join(" ")}
         </span>
+        {/*
+          ★ "고정" 배지는 **둘째 줄 앞**에 선다(2026-12-08). 첫 줄(보스 이름)이 이 블록의 답이라
+            그 줄의 폭을 뺏지 않는다. 폰(글자 없음)에서는 그리지 않는다 — 42px 칸은 얼굴이
+            가득 쓰고, 정보는 `title`·`sr-only`(`fixedSlotNote`)와 상세 창이 싣는다.
+        */}
         <span
           aria-hidden
-          className="truncate text-overline leading-tight text-ink-muted"
+          className="flex min-w-0 items-center gap-1 text-overline leading-tight text-ink-muted"
         >
-          {block.partyName} · {characterText}
+          {blockFixedSlot(block) === null ? null : <FixedSlotPill />}
+          <span className="truncate">
+            {block.partyName} · {characterText}
+          </span>
         </span>
       </span>
     </button>

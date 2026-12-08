@@ -66,6 +66,12 @@ project's language server is TypeScript only. Use ordinary tools there.
    fault — rewrite the brief, not the instruction.
 6. **Report** — report only passing results to the user, concisely, **in Korean**. Never hide
    incomplete items; state them explicitly.
+7. **Deploy — standing owner instruction (2026-12-08)**: *"되면 배포까지 해. 그냥 여기에 박아놔
+   구현완료되면 배포"*. Once a unit passes the DoD (§0.3) and the cross-verification of step 4,
+   **deploy without asking**: apply its migrations to the live DB first (additive schema must land
+   before the code that reads it), then commit and push to `master`, wait for Vercel `success`, run
+   the live check, and record it in `Claude/PROGRESS.md`. Do not deploy a unit that has not passed;
+   say what is still failing instead. If the runner script changed, replace it on LDPlayer too (§2.2).
 
 ### 0.3 Definition of Done — not done until all of these hold
 

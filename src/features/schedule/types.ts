@@ -34,6 +34,8 @@ import type {
   WeekKey,
 } from "@/types/domain";
 
+import type { FixedSlotEndReason } from "./lib/fixed-slot";
+
 /**
  * 가중치를 정수로 실어 보내기 위한 배율.
  *
@@ -243,6 +245,82 @@ export interface TimetableRun {
    *   빠진 사람과 불참을 누른 사람은 다른 사실이다.
    */
   readonly participants: readonly TimetableParticipant[];
+  /**
+   * ★ **이 런을 만든 고정팟 규칙**(2026-12-08) — 규칙이 **활성일 때만** non-null 이다.
+   *
+   * 해제된 규칙의 과거 런은 `party_runs.fixed_slot_id` 가 남아 있어도 `null` 로 내려간다 —
+   * "고정" 배지는 "앞으로도 매주 잡힌다" 는 약속이라, 끝난 약속에 붙이면 거짓말이다.
+   * 블록 배지 · 상세 창의 `고정 해제` 가 이 값 하나를 본다.
+   */
+  readonly fixedSlot: FixedSlotBrief | null;
+}
+
+/**
+ * 고정팟 규칙 한 줄의 화면 모양 — `party_fixed_slots` 의 **활성** 행(2026-12-08).
+ *
+ * 시각은 **KST 목요일 00:00 기준**이다(`lib/fixed-slot.ts` 머리말). `dayOffset` 0 이 목요일이라
+ * ISO 요일과 3칸 어긋난다 — 라벨은 반드시 `describeFixedSlot` 으로 만든다.
+ */
+export interface FixedSlotBrief {
+  readonly id: string;
+  /** KST 목요일 00:00 으로부터의 날 수(목=0 … 수=6). */
+  readonly dayOffset: number;
+  /** 그날 KST 00:00 으로부터의 분(0~1439). */
+  readonly startMinute: number;
+}
+
+/**
+ * 고정팟이 **자동으로 잡지 못한 회차** 하나(2026-12-08 2라운드) — `party_fixed_slots.last_skipped_week_key`
+ * · `last_skip_reason`. 서버가 **이번 주 이상일 때만** 싣는다(`toFixedSlotSkipNote`).
+ */
+export interface FixedSlotSkipNote {
+  /** 건너뛴 회차의 주차 키. 화면은 그 회차의 날짜(`M/d`)로 적는다(`describeFixedSlotSkip`). */
+  readonly weekKey: WeekKey;
+  /** 사람이 읽는 우리 문장(겹침 409 · 캐릭터 없음 · 일시 오류 등). */
+  readonly reason: string;
+}
+
+/** `/parties` 묶음 카드의 고정팟 한 줄 — 규칙 + 마지막으로 못 잡은 회차. */
+export interface FixedSlotBundleBrief extends FixedSlotBrief {
+  readonly lastSkip: FixedSlotSkipNote | null;
+}
+
+/** `DELETE /api/schedule/fixed-slots/{slotId}` 의 응답 본문. */
+export interface FixedSlotEndResponse {
+  readonly slotId: string;
+  readonly partyId: string;
+  /** 이 요청 전에 이미 해제돼 있었다(멱등 — 그래도 남은 앞으로의 런은 치운다). */
+  readonly alreadyEnded: boolean;
+  /** 지운 런 수. 클리어·드랍 기록이 없던 앞으로의 런이다. */
+  readonly deletedCount: number;
+  /** 기록이 붙어 있어 지우지 않고 취소한 런 수(`applyRunRemoval` 규칙). */
+  readonly cancelledCount: number;
+  /** 치운 런들이 걸친 주차 — 화면이 그 주차들의 시간표를 무효화한다. */
+  readonly weekKeys: readonly WeekKey[];
+}
+
+/**
+ * 등록 창이 `fixed: true` 로 보냈을 때의 결과(`POST .../runs` 응답의 `fixed`).
+ *
+ * ★ `error` 가 있으면 **이번 주 런은 만들어졌지만 규칙은 저장되지 않았다.** 응답은 그래도
+ *   201 이다 — 화면은 성공으로 닫고 이 문장을 경고로 옮긴다(라우트 머리말).
+ * ★ `failedWeeks` 는 "규칙은 저장됐지만 다음 주를 지금 만들지 못했다"이다. `retry` 가 거짓이면
+ *   (겹침 409 등) 그 주는 건너뛰고 그다음 주부터 다시 잡힌다. 참이면 일시 오류라 서버가 매시 다시
+ *   시도한다(`lib/fixed-slot.ts` 머리말).
+ * ★ `endedReason` 이 있으면 **규칙은 저장됐지만 등록 직후 끝났다**(3라운드 N5 — 그 사이 파티·묶음이
+ *   보관됐거나 남은 보스가 끝난 시즌 보스뿐이다). 화면은 "매주 자동으로 잡힙니다" 라고 말하면 안 된다.
+ */
+export interface FixedSlotRegistration {
+  /** 등록 직후 자동으로 만든 주차(보통 다음 주 하나). */
+  readonly createdWeekKeys: readonly WeekKey[];
+  readonly failedWeeks: readonly {
+    readonly weekKey: WeekKey;
+    readonly reason: string;
+    readonly retry: boolean;
+  }[];
+  /** 등록 직후 규칙이 끝났으면 그 이유. 저장 자체가 실패했으면(`error`) `null` 이다. */
+  readonly endedReason: FixedSlotEndReason | null;
+  readonly error: string | null;
 }
 
 /** 상세 모달의 명단 한 줄. */
@@ -506,6 +584,15 @@ export interface PartyBundleWire {
   readonly members: readonly PartyBundleMemberWire[];
   /** 이 묶음으로 잡힌 런 수. 보관을 막지는 않지만 **무엇이 걸려 있는지** 말해야 한다. */
   readonly runCount: number;
+  /**
+   * 이 묶음의 **활성 고정팟**(2026-12-08). `null` 이 정상이다. 한 묶음에 활성 규칙은 하나다
+   * (부분 유일 인덱스 `party_fixed_slots_bundle_active_uidx`).
+   *
+   * `/parties` 는 읽기 전용으로 `고정 · 매주 목 21:00` 을 적고, 이번 주 이상의 회차를 자동으로 잡지
+   * 못했으면 경고 한 줄을 덧붙인다(`lastSkip`). 만들고 해제하는 자리는 `/` 의 등록 창과 일정 상세
+   * 창이다 — 묶음 카드에 버튼을 두면 같은 일을 하는 입구가 둘이 된다.
+   */
+  readonly fixedSlot: FixedSlotBundleBrief | null;
 }
 
 /** `GET /api/schedule/parties/{partyId}/bundles` 의 응답 본문. */
@@ -574,6 +661,12 @@ export interface BundleOptionWire {
    * 한다 — 키 유무로 가리면 캐시가 낡은 동안 새로 들어온 구성원이 본인으로 오인된다.
    */
   readonly memberBossMinutes: Readonly<Record<string, CharacterBossMinutes | null>>;
+  /**
+   * 이 묶음의 **활성 고정팟**(2026-12-08 2라운드). 있으면 등록 창이 고정 체크를 막고
+   * `이미 고정팟 · 매주 목 21:00` 을 보여 준다 — 한 묶음에 활성 규칙은 하나다. 서버도 런을 만들기
+   * 전에 같은 확인으로 거절한다(등록 라우트). 마이그레이션 전에는 `null` 이다.
+   */
+  readonly fixedSlot: FixedSlotBrief | null;
 }
 
 /** `GET /api/schedule/bundles/mine` 의 응답 본문. */

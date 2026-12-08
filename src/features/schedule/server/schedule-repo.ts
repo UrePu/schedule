@@ -85,6 +85,7 @@ import type {
 } from "@/types/domain";
 
 import { crystalShareMeso } from "../lib/crystal";
+import { toFixedSlotBrief, toFixedSlotSkipNote } from "../lib/fixed-slot";
 import {
   candidateClearLabels,
   candidateClearNote,
@@ -99,6 +100,8 @@ import type {
   BundleShareInput,
   ChangeRunParticipantCharacterBody,
   ChangeRunParticipantCharacterResult,
+  FixedSlotBrief,
+  FixedSlotBundleBrief,
   GuestDeleteResult,
   GuestManageSnapshot,
   PartyBundleBossWire,
@@ -370,8 +373,13 @@ async function assertPartyVisible(
   if (alive.length === 0) throw partyNotVisible();
 }
 
-/** 쓰기 전 검사 — 요청자가 그 파티의 살아 있는 참가자인지. 참가자 id 를 돌려준다. */
-async function requirePartyMembership(
+/**
+ * 쓰기 전 검사 — 요청자가 그 파티의 살아 있는 참가자인지. 참가자 id 를 돌려준다.
+ *
+ * ★ export 는 고정팟(`server/fixed-slots.ts`)이 **같은 판정**을 쓰기 위해서다(2026-12-08).
+ *   "그 파티 구성원이면 누구나" 를 두 번 구현하면 한쪽만 고쳐지는 날이 온다.
+ */
+export async function requirePartyMembership(
   db: AdminDb,
   userId: string,
   partyId: PartyId,
@@ -2000,8 +2008,11 @@ async function ensurePartyBundleId(
  * ★ **보관된 묶음은 거절한다.** 보관은 "이제 이 조합으로는 안 돈다" 는 사용자의 결정이고,
  *   목록에 없는 것으로 새 일정을 잡는 길이 열려 있으면 그 결정이 뜻을 잃는다. 과거 런이
  *   계속 그것을 가리키는 것은 **기록**이라 다른 일이다.
+ * ★ export 는 고정팟 등록 확인(`assertFixedSlotRegistrable`)이 **같은 판정 · 같은 문장**을 쓰기
+ *   위해서다(2026-12-08 3라운드 N10). 그쪽이 이 확인보다 먼저 고정 여부를 답하면 남의 묶음의 고정
+ *   시각이 새어 나간다.
  */
-async function requireLiveBundle(
+export async function requireLiveBundle(
   db: AdminDb,
   partyId: PartyId,
   bundleId: string,
@@ -2648,6 +2659,7 @@ function toPartyBundle(
     readonly mainCharacterByUser: ReadonlyMap<string, string>;
     readonly minutesByCharacter: ReadonlyMap<string, CharacterBossMinutes>;
   },
+  fixedSlot: FixedSlotBundleBrief | null,
 ): PartyBundleWire {
   const bundleCharacterByParticipant = new Map(
     raw.party_bundle_characters.flatMap((row) =>
@@ -2727,7 +2739,53 @@ function toPartyBundle(
       };
     }),
     runCount,
+    fixedSlot,
   };
+}
+
+/**
+ * 묶음별 **활성 고정팟**(2026-12-08 — `/parties` 묶음 카드의 `고정 · 매주 목 21:00` · 등록 창의
+ * `이미 고정팟`). 한 묶음에 활성 규칙은 하나다(부분 유일 인덱스 `party_fixed_slots_bundle_active_uidx`).
+ *
+ * ★ 표가 없으면(마이그레이션 `20261208120000` 미적용) **빈 지도**다. 고정팟은 새 기능이고
+ *   묶음 목록은 그것 없이도 성립한다 — `hasPartyBossFeature` 와 같은 판단이다. 다른 실패는
+ *   그대로 500 이다(조용히 빈 목록을 내면 "고정팟이 사라졌다" 는 거짓을 그린다).
+ * ★ 못 잡은 회차(`lastSkip`)는 **이번 주 이상일 때만** 싣는다(`toFixedSlotSkipNote`) — 판정을
+ *   서버가 해서 화면이 렌더 중에 시계를 읽지 않게 한다.
+ */
+async function loadBundleFixedSlots(
+  db: AdminDb,
+  bundleIds: readonly string[],
+): Promise<ReadonlyMap<string, FixedSlotBundleBrief>> {
+  const byBundle = new Map<string, FixedSlotBundleBrief>();
+  if (bundleIds.length === 0) return byBundle;
+  const result = await db
+    .from("party_fixed_slots")
+    .select(
+      "id,bundle_id,day_offset,start_minute,ended_at,last_skipped_week_key,last_skip_reason",
+    )
+    .in("bundle_id", [...bundleIds])
+    .is("ended_at", null);
+  if (isMissingRelation(result.error)) return byBundle;
+  const rows = unwrap(result, "묶음 고정팟 조회");
+  const currentWeekKey = getWeekKey(new Date());
+  for (const row of rows) {
+    const brief = toFixedSlotBrief(row);
+    if (brief === null) continue;
+    byBundle.set(row.bundle_id, {
+      ...brief,
+      lastSkip: toFixedSlotSkipNote(row, currentWeekKey),
+    });
+  }
+  return byBundle;
+}
+
+/** 등록 창 묶음 옵션용 — 시각만. 못 잡은 회차는 `/parties` 가 말한다(등록 창에 경고를 하나 더 쌓지 않는다). */
+function fixedSlotBriefOf(
+  slot: FixedSlotBundleBrief | null,
+): FixedSlotBrief | null {
+  if (slot === null) return null;
+  return { id: slot.id, dayOffset: slot.dayOffset, startMinute: slot.startMinute };
 }
 
 /**
@@ -2750,7 +2808,7 @@ export async function fetchPartyBundles(
     buildPartySharesPayload(db, partyId),
   ]);
 
-  const [runCounts, characterNameById] = await Promise.all([
+  const [runCounts, characterNameById, fixedSlotByBundle] = await Promise.all([
     loadBundleRunCounts(
       db,
       raws.map((raw) => raw.id),
@@ -2762,6 +2820,11 @@ export async function fetchPartyBundles(
           row.character_id === null ? [] : [row.character_id],
         ),
       ),
+    ),
+    // 같은 단에 나란히 — 묶음 id 만 있으면 되고 다른 조회의 결과를 쓰지 않는다.
+    loadBundleFixedSlots(
+      db,
+      raws.map((raw) => raw.id),
     ),
   ]);
 
@@ -2806,6 +2869,7 @@ export async function fetchPartyBundles(
       characterNameById,
       runCounts.get(raw.id) ?? 0,
       { mainCharacterByUser, minutesByCharacter },
+      fixedSlotByBundle.get(raw.id) ?? null,
     ),
   );
 }
@@ -2924,14 +2988,24 @@ export async function fetchMyBundles(
     ]),
   );
 
-  const characterNameById = await loadBundleCharacterNames(db, [
-    ...raws.flatMap((raw) =>
-      raw.party_bundle_characters.flatMap((row) =>
+  const [characterNameById, fixedSlotByBundle] = await Promise.all([
+    loadBundleCharacterNames(db, [
+      ...raws.flatMap((raw) =>
+        raw.party_bundle_characters.flatMap((row) =>
+          row.character_id === null ? [] : [row.character_id],
+        ),
+      ),
+      ...myParticipants.flatMap((row) =>
         row.character_id === null ? [] : [row.character_id],
       ),
-    ),
-    ...myParticipants.flatMap((row) =>
-      row.character_id === null ? [] : [row.character_id],
+    ]),
+    /*
+      ★ 등록 창이 **이미 고정된 묶음**의 고정 체크를 막는다(2026-12-08 2라운드 D4). 왕복 한 번이고
+        묶음 수와 무관하다. 마이그레이션 전에는 빈 지도라 전부 `null` 로 접힌다.
+    */
+    loadBundleFixedSlots(
+      db,
+      raws.map((raw) => raw.id),
     ),
   ]);
 
@@ -3015,6 +3089,7 @@ export async function fetchMyBundles(
           // 묶음 쪽에 행이 있을 때만 "지정" 이다. 파티 폴백은 지정이 아니다.
           myCharacterAssigned: bundleCharacterId !== null,
           memberBossMinutes,
+          fixedSlot: fixedSlotBriefOf(fixedSlotByBundle.get(raw.id) ?? null),
         },
       ];
     });
@@ -5422,6 +5497,30 @@ async function findRunConflict(
  *    INSERT 에 넣으면 에러다. 넣지 않는다.
  * ⚠️ `max_party` 초과는 **막지 않는다.** 소프트 상한이라 화면이 경고만 한다 (§1.3 D5).
  */
+/**
+ * ★ **이 런들을 만든 고정팟 규칙과 그 회차**(2026-12-08 · 4라운드). 자동 생성(`server/fixed-slots.ts`)만
+ *   넘긴다 — 그래서 규칙이 만든 런도 `createPartyRuns` **하나**를 지난다(검증 · 번호 · 분배 · 소요 시간이
+ *   같은 길).
+ *
+ * 둘은 **함께만** 온다(이 타입이 강제한다 — DB 짝 CHECK `party_runs_fixed_occurrence_pair` 와 같은 규칙).
+ * 회차 키(`fixed_occurrence_week_key`)는 "이 런이 어느 주의 규칙 시각으로 잡혔나" 를 **기록**한다 —
+ * 해제 · 치우기가 이 값만 보고, 사람이 런을 옮겨도 바뀌지 않는다. 시각에서 계산하면 옮긴 폭만큼
+ * 틀린다(`lib/fixed-slot.ts` 머리말 "회차").
+ *
+ * 생략이 정상이며 그때는 두 컬럼을 **INSERT 에 싣지도 않는다.** 마이그레이션 `20261208120000` 이
+ * 적용되기 전에도 한 번 잡는 일정은 그대로 만들어져야 한다. 등록 창의 "고정팟" 첫 주는 규칙이 런보다
+ * 늦게 생기므로 여기로 오지 않고, 규칙을 저장한 직후 따로 찍힌다(`createFixedSlotForRuns`).
+ */
+export type FixedSlotRunStamp =
+  | {
+      readonly fixedSlotId?: undefined;
+      readonly fixedOccurrenceWeekKey?: undefined;
+    }
+  | {
+      readonly fixedSlotId: string;
+      readonly fixedOccurrenceWeekKey: WeekKey;
+    };
+
 export async function createPartyRuns(
   userId: string,
   input: CreateRunBundleInput & {
@@ -5444,7 +5543,7 @@ export async function createPartyRuns(
      * 겹침 검사도 못 막는다 — 멈춘 요청은 재입력이 만들기 전에 낡은 답을 받았을 수 있다. 웹은 넘기지 않는다.
      */
     readonly isAbandoned?: () => boolean;
-  },
+  } & FixedSlotRunStamp,
 ): Promise<readonly ScheduledRun[]> {
   const db = getAdminDb();
   const myParticipantId = await requirePartyMembership(
@@ -5737,6 +5836,14 @@ export async function createPartyRuns(
       entry_party_size: entryPartySize,
       created_by_participant_id: myParticipantId,
       note: input.note,
+      // 고정팟이 만든 런만 싣는다 — 생략 경로는 이 컬럼이 없는 DB 에서도 동작해야 한다.
+      // 규칙 id 와 회차 키는 함께 찍는다(`FixedSlotRunStamp` · DB 짝 CHECK).
+      ...(input.fixedSlotId === undefined
+        ? {}
+        : {
+            fixed_slot_id: input.fixedSlotId,
+            fixed_occurrence_week_key: input.fixedOccurrenceWeekKey,
+          }),
       // run_no  → 트리거가 넣는다. week_key → 생성 컬럼이라 넣으면 에러다.
     };
 
