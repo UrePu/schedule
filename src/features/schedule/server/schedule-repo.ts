@@ -2113,7 +2113,8 @@ async function loadBundleCharacters(
  * 사용자가 고른 **그 묶음**의 값이어야 하고, 아니면 익스+흉성 묶음을 골랐는데 카칼+노벨
  * 묶음에 저장된 분이 깔린다.
  */
-async function loadBundleBossDurations(
+/** ★ export 는 고정팟 미리보기(`fixed-slots.ts` — 다음 회차가 겹침에 막히는가)가 `createPartyRuns` 와 같은 재료를 읽으려고. */
+export async function loadBundleBossDurations(
   db: AdminDb,
   bundleId: string,
 ): Promise<ReadonlyMap<string, number | null>> {
@@ -5427,13 +5428,16 @@ export async function updatePartyRoster(
  */
 const RUN_CONFLICT_LOOKBACK_MINUTES = 600;
 
-interface RunConflict {
+export interface RunConflict {
   readonly at: Date;
   readonly bossDifficultyId: string;
 }
 
-/** 그 파티가 `[startsAt, endsAt)` 과 겹치는 런을 이미 갖고 있으면 **가장 이른 것**. */
-async function findRunConflict(
+/**
+ * 그 파티가 `[startsAt, endsAt)` 과 겹치는 런을 이미 갖고 있으면 **가장 이른 것**.
+ * ★ export 는 고정팟 미리보기(`fixed-slots.ts`)가 자동 생성이 막힐지를 **이 판정 그대로** 미리 보려고.
+ */
+export async function findRunConflict(
   db: AdminDb,
   partyId: string,
   startsAt: Date,

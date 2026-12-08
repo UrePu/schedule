@@ -26,6 +26,9 @@ import type {
   BundleOptionWire,
   ChangeRunParticipantCharacterBody,
   ChangeRunParticipantCharacterResult,
+  FixedSlotConvertPreview,
+  FixedSlotConvertRequest,
+  FixedSlotConvertResponse,
   FixedSlotEndResponse,
   FixedSlotRegistration,
   GuestDeleteResult,
@@ -252,8 +255,28 @@ function extractMessage(body: unknown): string | null {
 }
 
 /**
- * 실패는 **`Error` 하나로** 접는다. 화면(`ErrorState`)은 상태 코드가 아니라
- * "실패했다"만 알면 되고, TanStack Query 의 `isError` 가 그대로 에러 UI 를 켠다.
+ * 서버가 **응답한** 실패 — 문장(`message`)과 상태 코드(`status`)를 함께 든다.
+ *
+ * `Error` 를 상속하므로 `error.message` 만 보던 화면은 그대로 동작한다. 상태 코드를 싣는 이유는
+ * "**지금은 할 수 없다**"(4xx — 서버가 판정해 거절했다: 이미 고정 · 지난 주 · 그사이 바뀜 …)와 "**실패했다**"(5xx)를
+ * 화면이 다르게 그려야 하는 자리가 생겼기 때문이다(2026-12-08 "매주 고정" 확인창 — §4: 빨강은 실패 전용이고,
+ * 거절 사유는 문장이라 14px 이상이어야 한다). 네트워크 실패는 응답이 없으므로 이 타입이 아니다(`fetch` 의
+ * `TypeError` 가 그대로 올라간다) — 받는 쪽은 "이 타입이 아니면 실패" 로 읽으면 된다.
+ */
+export class ScheduleRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ScheduleRequestError";
+    this.status = status;
+  }
+}
+
+/**
+ * 실패는 **`Error` 로** 접는다. 대부분의 화면(`ErrorState`)은 상태 코드가 아니라 "실패했다"만 알면
+ * 되고, TanStack Query 의 `isError` 가 그대로 에러 UI 를 켠다. 서버가 응답한 실패는
+ * `ScheduleRequestError`(상태 코드 포함)라, 거절과 실패를 갈라 그려야 하는 화면은 그것을 본다.
  */
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -277,9 +300,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
-    throw new Error(
+    throw new ScheduleRequestError(
       extractMessage(body) ??
         `[schedule] 요청을 처리하지 못했습니다. (HTTP ${response.status})`,
+      response.status,
     );
   }
   return body as T;
@@ -718,6 +742,41 @@ export async function endFixedSlot(
     `/api/schedule/fixed-slots/${encodeURIComponent(slotId)}`,
     { method: "DELETE" },
   );
+}
+
+/**
+ * → `POST /api/schedule/fixed-slots/preview` — "매주 고정" 확인창의 **미리보기**(쓰기 없음).
+ *
+ * 보내는 것은 화면 블록의 런 id 다. 서버가 그것을 **회차 전체로 펼쳐**(시간으로 이어진 덩어리 하나 — 내가 빠진
+ * 보스 · 자정 너머 보스까지) 요일·시각 · 보스 · 참가자 · 보스별 명단 · 블록 밖 보스 · 흡수할 다음 회차 · 겹침에 막혀
+ * 자동으로 잡히지 않을 다음 주(`nextWeekBlocked` — 5라운드 F1)를 돌려준다.
+ * 같은 보스가 두 번 든 덩어리(조를 나눠 돌거나 연달아 두 번)는 400 이다.
+ * 저장할 때는 응답의 `runIds` 와 확인창이 말한 값(`expected`)을 보낸다.
+ */
+export async function previewFixedSlotConversion(
+  runIds: readonly RunId[],
+): Promise<FixedSlotConvertPreview> {
+  return request<FixedSlotConvertPreview>("/api/schedule/fixed-slots/preview", {
+    method: "POST",
+    body: JSON.stringify({ runIds }),
+  });
+}
+
+/**
+ * → `POST /api/schedule/fixed-slots` — **이미 잡힌 회차를 고정팟으로**(일정 상세 "매주 고정").
+ *
+ * 보내는 것은 **미리보기가 돌려준 `runIds`**(서버가 펼친 회차)와 **확인창이 말한 값**(`expected` — 요일·시각 ·
+ * 기준 주차 · 참가자 id 목록 · 흡수할 런)이다. 서버가 다시 펼쳐 둘 다 같을 때만 규칙을 저장하고 그 런들에 찍고 다음
+ * 주를 채운다(하나라도 다르면 409 — 확인창을 다시 열면 된다). 결과(`fixed`)는 등록 경로의 고정 결과와 같은
+ * 모양이고, 결과 문구가 실제 날짜를 적도록 시각 · 기준 주차 · 흡수한 회차가 함께 온다.
+ */
+export async function convertRunsToFixedSlot(
+  body: FixedSlotConvertRequest,
+): Promise<FixedSlotConvertResponse> {
+  return request<FixedSlotConvertResponse>("/api/schedule/fixed-slots", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

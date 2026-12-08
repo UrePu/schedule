@@ -1,16 +1,24 @@
 "use client";
 
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
   ChevronDown,
+  Pin,
   PinOff,
   Trash2,
   TriangleAlert,
   Undo2,
   UserMinus,
 } from "lucide-react";
-import { useCallback, useId, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { BossIcon } from "@/components/domain";
 import { BOSS_DIFFICULTY_BORDER_L } from "@/components/domain/boss-difficulty";
@@ -30,11 +38,24 @@ import {
   DEFAULT_RUN_MINUTES,
   formatRunGroupRange,
 } from "@/lib/domain/run-grouping";
-import { getBossCycle } from "@/lib/boss-master";
-import { queryKeys } from "@/lib/query-keys";
-import { kstDayKey, kstMoment, minutesFromTimeText } from "@/lib/time/kst-wallclock";
+import {
+  getBossCycle,
+  getBossEntry,
+  getBossShortName,
+} from "@/lib/boss-master";
+import {
+  dbQueryOptions,
+  previewQueryOptions,
+  queryKeys,
+} from "@/lib/query-keys";
+import {
+  formatDayMinute,
+  kstDayKey,
+  kstMoment,
+  minutesFromTimeText,
+} from "@/lib/time/kst-wallclock";
 import { formatKst, getWeekKey } from "@/lib/time/week";
-import { shiftWeekKey } from "@/lib/time/week-key";
+import { shiftWeekKey, weekOffsetFrom } from "@/lib/time/week-key";
 import { cn } from "@/lib/utils";
 import type {
   PersonId,
@@ -46,6 +67,10 @@ import {
   CLEAR_WONT_LINK_FIX,
   CLEAR_WONT_LINK_REASON,
   type FixedSlotBrief,
+  type FixedSlotConvertExpected,
+  type FixedSlotConvertPreview,
+  type FixedSlotConvertResponse,
+  type FixedSlotConvertRoster,
   type FixedSlotEndResponse,
   type ParticipantCharacterEdit,
   type RunCharacterCandidate,
@@ -55,13 +80,23 @@ import {
 
 import {
   changeRunParticipantCharacter,
+  convertRunsToFixedSlot,
   endFixedSlot,
+  fetchMyBundles,
+  previewFixedSlotConversion,
   removePartyRun,
   removePartyRuns,
   saveRunSignup,
+  ScheduleRequestError,
   updatePartyRun,
 } from "../data";
-import { describeFixedSlot } from "../lib/fixed-slot";
+import {
+  describeFixedSlot,
+  describeFixedSlotEndReason,
+  fixedSlotInstant,
+  isOnlyForeseenFixedSlotSkip,
+  type FixedSlotTime,
+} from "../lib/fixed-slot";
 import type { DayRow } from "../lib/overlay-layout";
 import {
   participantAcrossRuns,
@@ -107,11 +142,24 @@ import {
  * ─────────────────────────────────────────────────────────────────────────────
  * 조치는 **세 가지뿐이고, 각각 영향 범위가 다르다**
  * ─────────────────────────────────────────────────────────────────────────────
- * | 조치        | 누구에게 영향 | 되돌리기                                   |
- * |-------------|---------------|--------------------------------------------|
- * | 시각 옮기기 | 파티 전원     | 다시 옮기면 된다                           |
- * | 빠지기      | **나만**      | 결과 화면의 `되돌리기`(§ 아래 주의)        |
- * | 삭제/취소   | 파티 전원     | **없다** → 그래서 확인을 한 번 받는다      |
+ * | 조치        | 누구에게 영향 | 되돌리기                                                         |
+ * |-------------|---------------|------------------------------------------------------------------|
+ * | 시각 옮기기 | 파티 전원     | 다시 옮기면 된다                                                 |
+ * | 매주 고정   | 파티 전원     | **온전히는 없다** — `고정 해제`는 시작 전 회차를 지운다(이 일정이 시작 전이면 **이 일정까지**) → 확인을 한 번 받는다 |
+ * | 빠지기      | **나만**      | 결과 화면의 `되돌리기`(§ 아래 주의)                              |
+ * | 삭제/취소   | 파티 전원     | **없다** → 그래서 확인을 한 번 받는다                            |
+ *
+ * ★ `매주 고정`(2026-12-08, 발주: *"이미 잡힌 거에서도 이거 고정으로 변환하는 기능 있으면
+ *   좋을거같은데"*) — 고정팟은 원래 빈 칸에서 새로 잡을 때의 체크로만 걸 수 있었다. 이 블록의
+ *   **회차**가 그대로 매주 반복된다(보스 · 참가자 · 요일·시각을 서버가 그 회차의 런에서 읽는다).
+ *   ⚠️ 블록 ≠ 회차다(교차 검증 D1 · D2): 시간표는 내가 빠진 보스를 그리지 않고 KST 자정 · 목 00:00 에서
+ *   블록을 끊는다. 그래서 확인창은 **서버의 미리보기**(회차 = 시간으로 이어진 덩어리 하나를 펼친 결과)를
+ *   보여 주고, 저장은 그 목록과 확인창이 말한 값을 보낸다(`FixConfirm`). 블록에서 보스 수 · 시각을 직접 세지
+ *   않는다. 고정팟이 나타낼 수 없는 회차(같은 보스가 두 번 — 조를 나눠 돌거나 연달아 두 번)는 서버가 막고,
+ *   보스마다 가는 사람이 다른 회차는 막지 않고 보스별 명단으로 경고한다(4라운드).
+ *   ⚠️ 되돌리기가 "다시 풀면 그만" 이 아니다. 해제(`endFixedSlot`)는 **첫 보스가 아직 시작하지 않은 회차를
+ *   모두** 치우고, 고정을 건 이 일정도 그 회차다 — 시작 전에 풀면 이 일정까지 파티 전원의 시간표에서
+ *   사라진다. 확인창이 그 사실을 미리 말한다.
  *
  * ⚠️ **빠지기는 이 창에서 한 방향뿐이다.** 시간표는 `status = 'going'` 인 런만 그리므로
  *    (`timetable-repo` 의 조회 조건) 불참으로 바꾸는 순간 그 블록이 격자에서 사라지고,
@@ -299,6 +347,157 @@ function unfixMessage(result: FixedSlotEndResponse): string {
   return `다음 주부터 자동으로 잡히지 않습니다. 앞으로 잡혀 있던 일정 ${String(removed)}건을 치웠습니다.${cancelledText} ${tail}`;
 }
 
+/**
+ * "매주 고정" 이 **경고로** 끝났을 때 창 안에 남기는 말(2026-12-08) — 바로 끝남 · 다음 주를 못 잡음.
+ *
+ * ★ 토스트도 함께 띄우지만 그것만으로는 모자란다. 이 창은 닫히지 않고, 토스트는 모달 아래에 깔린다
+ *   (`CharacterNotice` 와 같은 이유). 성공은 위에 "고정팟 · 매주 …" 줄이 서는 것으로 보이지만, **바로
+ *   끝난 경우는 그 줄이 서지 않아** 창만 보면 아무 일도 없었던 것과 구별되지 않는다.
+ * ★ 블록 키를 함께 든다 — 다른 블록을 열었으면 그 블록의 일로 읽히면 안 된다.
+ */
+interface FixNotice {
+  readonly blockKey: string;
+  readonly title: string;
+  readonly description: string;
+  readonly detail: string;
+}
+
+/**
+ * "매주 고정" 이 **거절**(4xx — 미리보기든 저장이든)됐을 때 조치 줄에 남기는 한 줄(5라운드 F3).
+ *
+ * ★ 확인 패널 **밖**에 둔다. 거절은 대개 화면이 낡았다는 뜻이라 거절 직후 이 블록과 묶음 목록을 다시 읽는데
+ *   (4라운드 D5), 다시 읽은 블록이 이미 고정이면 "매주 고정" 버튼이 감춰지고 패널도 함께 사라진다. 패널 안에 둔
+ *   문장은 그때 같이 사라져 **누른 사람이 왜 안 됐는지 모르는 채로** 남는다. 그래서 블록 키와 함께 부모가 든다
+ *   (`FixNotice` 와 같은 수명 — 다른 블록을 열면 지운다).
+ * ★ 파티 이름 · 시각 범위를 함께 든다 — 다시 읽은 블록의 키가 바뀌면 부모가 그 블록을 찾지 못해 `block` 이
+ *   null 이 되는데("사라진 블록" 화면), 그때 창 제목에 쓸 것이 이것뿐이다(`LeftSnapshot` 과 같은 이유).
+ */
+interface FixRefusalNotice {
+  readonly blockKey: string;
+  /** 서버 문장 그대로(4xx 응답의 `message`). */
+  readonly sentence: string;
+  readonly partyName: string;
+  readonly rangeText: string;
+}
+
+/**
+ * 묶음 전체에서 빠진 결과를 **창 밖에서** 말할 때의 토스트(6차 G3 · 7차 H3) — 결과 화면("빠졌습니다")이 설 수 없을 때다:
+ * 빠지는 중에 사용자가 닫았거나, 성공 직후 재조회가 블록을 지우기 전에 닫았다. 보스 하나만 빠졌을 때의 토스트와 같은 문구 계열.
+ */
+const LEFT_BLOCK_TOAST = {
+  tone: "success",
+  title: "이 일정에서 빠졌습니다",
+  description: "나만 빠집니다. 일정 자체는 남아 있고, 내 시간표에서만 사라집니다.",
+} as const;
+
+/** 회차 날짜 — 주차 키(`2026-W51`)는 사람이 읽는 말이 아니다. 그 주의 규칙 시각을 `M/d` 로 적는다. */
+function occurrenceDay(weekKey: WeekKey, slotTime: FixedSlotTime): string {
+  return formatKst(fixedSlotInstant(weekKey, slotTime), "M/d");
+}
+
+/** 주차 키들 중 가장 늦은 것(빈 목록이면 `fallback`). 주차 비교는 `weekOffsetFrom` 하나로 한다. */
+function latestWeekKey(
+  fallback: WeekKey,
+  weekKeys: readonly (WeekKey | null)[],
+): WeekKey {
+  let latest = fallback;
+  for (const weekKey of weekKeys) {
+    if (weekKey !== null && weekOffsetFrom(weekKey, latest) > 0) latest = weekKey;
+  }
+  return latest;
+}
+
+/**
+ * "매주 고정" 의 결과를 **세 갈래**로 — 서버가 실제로 한 일만 말한다(등록 창의 고정 토스트 ②③④와 같은
+ * 원칙, 문장만 전환에 맞게). `notice` 는 경고 갈래에만 있다(`FixNotice`).
+ *
+ * ★ 요일·시각과 날짜는 **응답의 값**(서버가 펼친 회차의 시각 · 기준 주차 · 흡수한 회차)으로 적는다 —
+ *   화면 블록의 시작이 아니다(블록이 회차의 뒤 절반일 수 있다 — D2).
+ * ★ 성공 문장은 **실제 다음 날짜**를 말한다(교차 검증 D6). 예전의 "다음 주부터" 는 이번 주 블록에서만
+ *   맞았다 — 다음 주 블록을 고정하면 첫 자동 생성은 그다음 주이고, 흡수했으면 흡수한 회차 다음이다.
+ * ★ 설명(description)은 "무엇이 안 됐는가" 만, "그다음에 어떻게 되는가" 는 사유(detail)가 말한다 —
+ *   사유마다 다음이 다르다(등록 창 ★ 설명과 사유).
+ * ★ **확인창이 예고한 막힌 주**(`foreseenBlockedWeekKey` — 확인창의 `expected.nextWeekBlockedWeekKey`)만 건너뛰었으면
+ *   경고가 아니라 성공이다(6차 G4 · `isOnlyForeseenFixedSlotSkip`). 확인창이 이미 "그 주는 자동으로 잡지 않습니다" 라고
+ *   말했으므로 같은 경고를 다시 하지 않고, 첫 자동 날짜를 그 주 + 1 로 적는다. 다른 주가 섞이거나 재시도면 지금처럼 경고다.
+ */
+function convertOutcome(
+  result: FixedSlotConvertResponse,
+  foreseenBlockedWeekKey: WeekKey | null,
+): {
+  readonly tone: "success" | "warning";
+  readonly title: string;
+  readonly description: string;
+  readonly detail: string | null;
+} {
+  const slotTime: FixedSlotTime = {
+    dayOffset: result.dayOffset,
+    startMinute: result.startMinute,
+  };
+  const label = describeFixedSlot(slotTime);
+  const made = result.fixed.createdWeekKeys;
+  if (result.fixed.endedReason !== null) {
+    return {
+      tone: "warning",
+      title: "고정팟을 걸었지만 바로 끝났습니다",
+      description:
+        made.length === 0
+          ? "이번 일정은 그대로 남고, 매주 자동으로 잡히지는 않습니다."
+          : `함께 잡은 ${String(made.length)}주치 일정은 남아 있고, 그 뒤로는 자동으로 잡지 않습니다.`,
+      detail: describeFixedSlotEndReason(result.fixed.endedReason),
+    };
+  }
+  const foreseenOnly = isOnlyForeseenFixedSlotSkip(
+    result.fixed.failedWeeks,
+    foreseenBlockedWeekKey,
+  );
+  const failure = foreseenOnly ? undefined : result.fixed.failedWeeks[0];
+  if (failure !== undefined) {
+    const day = occurrenceDay(failure.weekKey, slotTime);
+    return {
+      tone: "warning",
+      title: `고정팟을 걸었습니다 · ${label}`,
+      description: failure.retry
+        ? `${day} 일정은 아직 만들지 못했습니다.`
+        : `${day} 일정은 자동으로 잡지 못했습니다.`,
+      detail: failure.reason,
+    };
+  }
+
+  const sentences: string[] = [];
+  if (result.absorbedWeekKey !== null) {
+    sentences.push(
+      `${occurrenceDay(result.absorbedWeekKey, slotTime)} 일정은 이미 잡혀 있어 고정에 넣었습니다.`,
+    );
+  }
+  const firstMade = made[0];
+  if (firstMade === undefined) {
+    // 지금 아무것도 만들지 않았다 — 처음 자동으로 잡히는 회차의 날짜를 적는다.
+    const nextAuto = shiftWeekKey(
+      latestWeekKey(result.anchorWeekKey, [
+        result.absorbedWeekKey,
+        // 예고한 막힌 주만 건너뛰었으면 그 주 + 1 이 첫 자동 날짜다(확인창과 같은 날짜).
+        foreseenOnly ? foreseenBlockedWeekKey : null,
+      ]),
+      1,
+    );
+    sentences.push(`${occurrenceDay(nextAuto, slotTime)}부터 매주 자동으로 잡힙니다.`);
+  } else {
+    sentences.push(
+      made.length === 1
+        ? `${occurrenceDay(firstMade, slotTime)} 일정도 함께 잡았습니다.`
+        : `${occurrenceDay(firstMade, slotTime)}부터 ${String(made.length)}주치 일정도 함께 잡았습니다.`,
+      "그 뒤로도 매주 자동으로 잡힙니다.",
+    );
+  }
+  return {
+    tone: "success",
+    title: `고정팟으로 바꿨습니다 · ${label}`,
+    description: sentences.join(" "),
+    detail: null,
+  };
+}
+
 /** 블록의 고정팟 규칙 — 활성 규칙이 만든 런이 하나라도 있으면 그 규칙(시간표 배지와 같은 판정). */
 function fixedSlotOf(runs: readonly TimetableRunAt[]): FixedSlotBrief | null {
   for (const run of runs) {
@@ -310,6 +509,54 @@ function fixedSlotOf(runs: readonly TimetableRunAt[]): FixedSlotBrief | null {
 /** 런들이 걸친 주차 전부. 묶음은 목요일 초기화를 넘을 수 있다(수 23:40 ~ 목 00:20). */
 function weekKeysOf(runs: readonly TimetableRunAt[]): readonly WeekKey[] {
   return [...new Set(runs.map((run) => getWeekKey(run.scheduledAt)))];
+}
+
+const NO_RUNS: readonly TimetableRunAt[] = [];
+
+/**
+ * 이 블록을 "매주 고정" 으로 바꿀 수 있는가 — 쓸 수 있는 사람 · 아직 고정이 아님 · **모든 런에 묶음이
+ * 있음**(규칙은 "이 묶음을 매주" 다 — 묶음 이전의 예전 런은 서버도 400 으로 거절한다) · **지난 주
+ * 블록이 아님**(교차 검증 D6 — 서버도 지난 주 회차를 400 으로 거절한다).
+ * ★ 같은 묶음인지는 보지 않는다 — 시간표가 블록을 묶음으로 끊으므로(`sameBundle`) 한 블록은 한 묶음이다.
+ * ★ "지난 주" 는 블록의 시작 주차 < 이번 주다. `currentWeekKey` 를 아직 모르면(서버 렌더) 막지 않는다 —
+ *   창은 그때 닫혀 있고, 판정은 어차피 서버가 한다.
+ */
+function isConvertible(
+  runs: readonly TimetableRunAt[],
+  viewerPersonId: PersonId | null,
+  currentWeekKey: WeekKey | null,
+): boolean {
+  const first = runs[0];
+  return (
+    viewerPersonId !== null &&
+    first !== undefined &&
+    fixedSlotOf(runs) === null &&
+    runs.every((run) => run.bundleId !== null) &&
+    (currentWeekKey === null ||
+      weekOffsetFrom(getWeekKey(first.scheduledAt), currentWeekKey) >= 0)
+  );
+}
+
+/*
+  ── 지금이 어느 주인가 — 시계는 **바깥 저장소**로 읽는다 ──────────────────────────
+  렌더 중 `new Date()` 를 직접 부르면 순수하지 않다(같은 입력에 다른 출력 — 아래 `UnfixConfirm` 이
+  같은 이유로 "시작 전인가" 를 판단하지 않는다). `useSyncExternalStore` 의 스냅샷으로 읽으면 매 렌더
+  새로 읽되 React 가 그것을 바깥 값으로 다룬다. 주차 키는 문자열이라 같은 주 동안 스냅샷이 같다.
+  ★ 시계는 바뀌어도 알리지 않는다(`subscribeToClock` 은 아무것도 구독하지 않는다) — 목 00:00 을 넘긴
+    채 창을 열어 두면 다음 렌더에서야 바뀐다. 버튼 하나의 표시라 그 정도면 충분하고, 서버가 같은 판정을 한다.
+  ★ 서버 스냅샷은 `null` 이다 — 서버 렌더에서 이 창은 닫혀 있다.
+*/
+function subscribeToClock(): () => void {
+  return unsubscribeFromClock;
+}
+function unsubscribeFromClock(): void {
+  // 구독한 것이 없으므로 풀 것도 없다.
+}
+function readCurrentWeekKey(): WeekKey | null {
+  return getWeekKey(new Date());
+}
+function readServerWeekKey(): WeekKey | null {
+  return null;
 }
 
 export function RunDetailDialog({
@@ -352,8 +599,85 @@ export function RunDetailDialog({
     useState<CharacterNotice | null>(null);
   /** "고정 해제" 확인 패널이 열려 있는가(2026-12-08). 삭제 확인과 같은 모양 — 한 번만 묻는다. */
   const [confirmingUnfix, setConfirmingUnfix] = useState(false);
+  /** "매주 고정" 확인 패널이 열려 있는가(2026-12-08). 옮기기 폼 · 삭제 확인과 **함께 열리지 않는다.** */
+  const [confirmingFix, setConfirmingFix] = useState(false);
+  /**
+   * `confirmingFix` 의 **커밋된 값**(6차 G2). 저장 실패가 돌아왔을 때 패널이 아직 열려 있는지 묻는다 — `fix.onError` 의
+   * 클로저는 누른 순간의 값을 들고 있어, 그 사이 창을 닫았다 다시 열어 패널이 접혔어도 "열려 있다" 고 읽는다.
+   */
+  const confirmingFixRef = useRef(confirmingFix);
+  useEffect(() => {
+    confirmingFixRef.current = confirmingFix;
+  }, [confirmingFix]);
+  const [fixNotice, setFixNotice] = useState<FixNotice | null>(null);
+  const [fixRefusal, setFixRefusal] = useState<FixRefusalNotice | null>(null);
 
   const blockKey = block?.key ?? null;
+
+  /**
+   * 이 창이 **지금 그리고 있는** 블록 키 — 커밋된 값(아래 mutation 정리 effect 가 갱신한다). 비동기 응답이
+   * "아직 그 블록을 보고 있는가" 를 물을 때 쓴다(`fix.onError`). 렌더 중에는 읽지 않는다.
+   */
+  const shownBlockKeyRef = useRef(blockKey);
+
+  /**
+   * **사용자가 창을 닫은 횟수**("닫힘 세대" — 7차 H2). `endDialog` 만 올린다. 비동기 응답은 요청을 보낸 순간의 값과 비교해
+   * "그 사이 사용자가 닫았는가" 를 묻는다. `shownBlockKeyRef` 만으로는 이 둘을 가를 수 없다 — 사용자가 닫아도, 블록이
+   * **스스로** 사라져도(재조회로 키가 바뀌거나 내가 빠짐) 창의 블록은 똑같이 null 이다.
+   */
+  const closeGenerationRef = useRef(0);
+
+  /**
+   * 비동기 응답을 **창 안에** 남겨도 되는가(7차 H2) — 보낸 뒤 사용자가 닫지 않았고(세대 같음), 창이 지금 그 블록이거나 그
+   * 블록이 스스로 사라져 비었다(null — "빠진 뒤의 결과 화면" · "사라진 블록" 화면이 설 자리다).
+   * ★ **다른 블록이 열려 있으면 거짓**이다 — 지난 블록의 결과 화면이 지금 블록을 덮으면 안 된다. 실제로는 이 창이 모달이라
+   *   다른 블록을 열려면 먼저 닫아야 하고(세대가 오른다), 부모는 블록을 **키로** 다시 찾으므로 재조회로 키가 바뀐 블록은
+   *   "다른 키" 가 아니라 null 로 온다(`week-timetable` 의 `openKey`). 그래서 이 갈래는 방어선이다.
+   * ⚠️ 렌더 중에 부르지 않는다(ref 를 읽는다) — mutation 콜백에서만 쓴다.
+   */
+  const ownsDialog = (generation: number, key: string): boolean => {
+    const shown = shownBlockKeyRef.current;
+    return (
+      closeGenerationRef.current === generation &&
+      (shown === key || shown === null)
+    );
+  };
+
+  /**
+   * **창을 끝내는 길**(7차 H3에서 둘로 갈랐다) — 결과 화면의 버튼(닫기 · 다시 참가하기 · 그 화면의 닫기 단추)이 부른다.
+   * 사용자 닫힘의 나머지 길은 아래 `closeDialog` 이고, 그것도 결국 이것을 지난다.
+   * ★ 닫힘 세대를 올린다(`closeGenerationRef`).
+   * ★ 고정 거절 안내(`fixRefusal`)를 지운다(5라운드 F3). 그 안내는 블록이 **스스로** 사라졌을 때(거절 뒤 재조회로 키가
+   *   바뀜) "사라진 블록" 화면으로 남아야 하는데, 사용자가 닫은 경우까지 그 화면이 뜨면 닫은 창이 다시 열린다.
+   * ★ `left`(빠진 뒤의 결과 화면)도 지운다(6차 G3). 빠지기가 성공한 직후 재조회가 블록을 지우기 전에 사용자가 닫으면, 닫힌 뒤
+   *   `block` 이 null 이 되면서 남아 있던 `left` 가 "빠졌습니다" 창을 **다시 띄웠다.** 결과 화면은 블록이 **스스로** 사라질 때만
+   *   선다 — 그 경우는 이 함수를 지나지 않으므로 되돌리기 흐름은 그대로다.
+   */
+  /*
+   * ★ 결과 화면에서 "다시 참가하기" 가 **실패한 채** 닫으면 그 오류를 비운다(8차 J3). 결과 화면은 블록이 없는(null) 채로
+   *   닫히므로 "블록이 바뀌면 오류를 비운다" effect 가 돌지 않고, 다음에 연 블록의 조치 영역에 지난 실패가 선다.
+   *   이벤트 핸들러에서 부르므로 렌더 중 저장소 변경이 아니다. 진행 중인 요청은 비우지 않는다(호출별 콜백이 끊긴다).
+   * ★ `useCallback` 이 아니라 평범한 함수다 — `setSignupStatus` 는 아래에서 선언되므로 의존성 배열에 넣으면 렌더 중에
+   *   선언 전 접근이 된다. 본문은 부를 때만 읽으므로 문제가 없다.
+   */
+  const endDialog = () => {
+    closeGenerationRef.current += 1;
+    setFixRefusal(null);
+    setLeft(null);
+    if (setSignupStatus.isError) setSignupStatus.reset();
+    onClose();
+  };
+
+  /**
+   * **사용자가 창을 닫는 길** — 닫기 단추 · 바깥 누름 · Esc · 조치가 성공한 뒤 닫힘 · "사라진 블록" 화면.
+   * ★ 빠지기가 성공해 `left` 가 섰는데 재조회가 블록을 지우기 **전에** 닫으면(7차 H3) 결과 화면을 보지 못한 채 끝난다 —
+   *   아무 말 없이 닫히면 조용한 성공이다. 그래서 지우기 전에 같은 성공 토스트를 띄운다.
+   * ★ 결과 화면 **자체**의 버튼은 이것이 아니라 `endDialog` 를 부른다 — 결과를 이미 본 뒤라 토스트가 중복이다.
+   */
+  const closeDialog = () => {
+    if (left !== null) toaster.notify(LEFT_BLOCK_TOAST);
+    endDialog();
+  };
 
   /*
     ── 다른 블록을 열면 직전 창에서 하던 것은 **전부 지난 일**이다 ──────────────
@@ -366,21 +690,84 @@ export function RunDetailDialog({
     ★ `blockKey` 만 본다 — 블록 **객체**는 재조회마다 참조가 갈리므로 그것을 기준으로
       삼으면 60초마다 사용자가 하던 조작이 초기화된다.
   */
+  /*
+    ★ **창이 닫힐 때(`blockKey` → null)도 같은 자리 · 같은 방식으로** 지운다(5라운드 F2). 예전에는 다른 블록을
+      열 때만 지워서, "매주 고정" 확인을 연 채로 닫고 **같은 블록을** 다시 열면 패널이 열린 채로 서 있었다 —
+      키가 같으니 "다른 블록" 판정에 걸리지 않았다. 해제 확인 · 삭제 확인 · 옮기기 폼도 같은 꼴이었다.
+      창을 닫았으면 지난 일이다.
+    ★ 이 조정은 `blockKey` 가 null 로 바뀐 **까닭을 모른다** — 사용자가 닫았는지, 블록이 스스로 사라졌는지(재조회로 키가
+      바뀜 · 내가 빠짐). 그래서 null 에서도 **남기는 것 둘**이 있고, 사용자가 닫은 경우는 `endDialog` 가 먼저 지운다:
+      · `left` — 빠지기 직후 블록이 격자에서 **스스로** 사라지는 그 순간이 "빠진 뒤의 결과 화면" 이다. 여기서 지우면
+        되돌릴 길이 사라진다. 다른 블록을 열 때는 지운다. 사용자가 닫았으면 `endDialog` 가 지웠다(6차 G3) — 성공 직후
+        재조회 전에 닫은 경우의 결과는 `closeDialog` 가 토스트로 말한다(7차 H3).
+      · `fixRefusal` — 거절 뒤 다시 읽은 블록이 사라졌으면(키가 바뀜) "사라진 블록" 화면이 그 문장을 말한다.
+        사용자가 닫은 경우는 `endDialog` 가 먼저 지웠다. 다른 블록을 열면 그 블록의 일이 아니므로 지운다.
+    ★ mutation 의 낡은 오류는 여기서 지우지 않는다 — 렌더 중에 외부 저장소(TanStack)를 바꿀 수 없다. 아래
+      "오류로 끝난 요청" effect 가 같은 판정(`blockKey` 가 바뀜)으로 지운다.
+  */
   const [seenKey, setSeenKey] = useState<string | null>(blockKey);
-  if (blockKey !== null && blockKey !== seenKey) {
+  if (blockKey !== seenKey) {
     setSeenKey(blockKey);
     setPendingRemoval(null);
     setMoveForm(null);
-    setLeft(null);
+    if (blockKey !== null) setLeft(null);
     /* 다른 블록의 안내가 남으면 **방금 안 고친 일정을 고쳤다고** 말하게 된다. */
     setDurationNotice(null);
     setPickerParticipantId(null);
+    /* 같은 블록을 다시 열 때 옛 문구가 남아 있으면 안 된다. */
     setCharacterNotice(null);
     // 다른 일정의 "고정 해제" 확인을 그대로 누르게 두면 안 된다(삭제 확인과 같은 이유).
     setConfirmingUnfix(false);
+    // "매주 고정" 도 같다 — 다른 블록을 고정하게 된다.
+    setConfirmingFix(false);
+    setFixNotice(null);
+    if (
+      blockKey !== null &&
+      fixRefusal !== null &&
+      fixRefusal.blockKey !== blockKey
+    ) {
+      setFixRefusal(null);
+    }
   }
-  /* 창을 닫았으면 지난 일이다. 같은 블록을 다시 열 때 옛 문구가 남아 있으면 안 된다. */
-  if (blockKey === null && characterNotice !== null) setCharacterNotice(null);
+
+  /*
+    ── "매주 고정" 을 막아야 하는가 — 그 묶음에 **다른 시각의 고정팟**이 이미 있다 · 묶음이 보관됐다 ──────
+    ★ 등록 창과 **같은 쿼리 · 같은 옵션**이다(`queryKeys.db.party.myBundles()` + `fetchMyBundles`,
+      `BundleOptionWire.fixedSlot`). 한 묶음에 활성 규칙은 하나라, 있으면 서버도 409 로 거절한다 —
+      누르기 전에 그 규칙의 시각을 말해 "그 일정을 찾아 풀면 된다" 를 알린다.
+    ★ **보관된 묶음이면 버튼을 감춘다**(교차 검증 D5). `fetchMyBundles` 는 "내 파티의 **살아 있는** 묶음
+      전부" 다(`schedule-repo` — 내가 구성원인 파티 · `archived_at is null`). 그래서 다 읽었는데 이 블록의
+      묶음이 없으면 보관된 묶음이고, 서버도 400 으로 거절한다 — 누를 수 없는 버튼을 띄우지 않는다.
+    ★ 이 블록 자신이 고정이면 버튼이 없으므로 읽지 않는다(`enabled`). 캐시는 등록 창과 공유한다.
+    ★ 로딩 중 · 실패면 **막지도 감추지도 않는다** — 버튼은 그 자리에 열려 있고 판정은 서버(미리보기의
+      409 · 400)가 한다. 로딩 때문에 버튼이 사라졌다 나타나면 조치 줄이 흔들린다.
+    ⚠️ 훅이라 아래 "빠진 뒤의 결과 화면" 의 이른 반환보다 **앞**에 있어야 한다.
+  */
+  const currentWeekKey = useSyncExternalStore(
+    subscribeToClock,
+    readCurrentWeekKey,
+    readServerWeekKey,
+  );
+  const convertCandidate = isConvertible(
+    block?.runs ?? NO_RUNS,
+    viewerPersonId,
+    currentWeekKey,
+  );
+  const bundlesQuery = useQuery({
+    ...dbQueryOptions(queryKeys.db.party.myBundles()),
+    queryFn: fetchMyBundles,
+    enabled: convertCandidate,
+  });
+  const blockBundleId = block?.runs[0]?.bundleId ?? null;
+  const blockBundle =
+    blockBundleId === null
+      ? undefined
+      : bundlesQuery.data?.find((bundle) => bundle.bundleId === blockBundleId);
+  const bundleFixedSlot = blockBundle?.fixedSlot ?? null;
+  /** 다 읽었는데 이 블록의 묶음이 목록에 없다 = 보관된 묶음(D5). */
+  const bundleArchived =
+    bundlesQuery.data !== undefined && blockBundle === undefined;
+  const convertible = convertCandidate && !bundleArchived;
 
   /**
    * ★ **한 번의 일정 변경이 움직이는 것 전부** (§2.4 Rule 5).
@@ -393,28 +780,64 @@ export function RunDetailDialog({
    *    나타나므로 두 주차를 모두 날려야 한쪽이 유령 항목을 들고 남지 않는다.
    * ★ `income.root()` 까지 날린다 — 참가 인원과 입장 인원이 바뀌면 분배 몫이 다시
    *   계산된다(`distribute_meso`). 금액을 화면이 다시 적지 않으므로 무효화가 유일한 길이다.
+   * ★ 목록은 `refreshRunChange` **하나**가 갖는다. 그것은 재조회가 끝날 때까지 기다릴 수 있는
+   *   약속을 돌려주고("매주 고정" 이 쓴다 — 그 mutation 머리말), 이 함수는 기다리지 않는 모양이다.
+   */
+  const refreshRunChange = useCallback(
+    (partyId: string, weekKeys: readonly WeekKey[]): Promise<unknown> =>
+      Promise.all([
+        ...[...new Set(weekKeys)].flatMap((key) => [
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.db.runs.list(partyId, key),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.db.party.mine(key),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.db.runs.timetable(key),
+          }),
+        ]),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.db.dashboard.root(),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.db.income.root(),
+        }),
+      ]),
+    [queryClient],
+  );
+  /**
+   * 다른 조치(옮기기 · 소요 시간 · 캐릭터 · 삭제 · 빠지기)의 무효화 — `refreshRunChange` 에 **열린 "매주 고정"
+   * 미리보기**를 더한다. 소요 시간을 고치면 회차의 이어짐이 바뀌어 미리보기가 낡는다(`runs.list` ·
+   * `runs.timetable` 의 형제라 명시해야 한다 — `fixedSlotPreviewRoot` 머리말).
+   * ★ "매주 고정" 자신의 실패에는 이것을 쓰지 않는다(`fix` 의 `onError`) — 확인창이 서버 오류 문장("확인창을
+   *   다시 열어 주세요")을 보여 주는 동안 그 아래 미리보기가 말없이 바뀌면 사람은 어느 쪽이 지금인지 모른다.
    */
   const invalidateRunChange = useCallback(
     (partyId: string, weekKeys: readonly WeekKey[]) => {
-      for (const key of new Set(weekKeys)) {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.db.runs.list(partyId, key),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.db.party.mine(key),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.db.runs.timetable(key),
-        });
-      }
+      void refreshRunChange(partyId, weekKeys);
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.db.dashboard.root(),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.db.income.root(),
+        queryKey: queryKeys.db.runs.fixedSlotPreviewRoot(),
       });
     },
-    [queryClient],
+    [queryClient, refreshRunChange],
+  );
+  /**
+   * "매주 고정" 이 **거절**(미리보기 4xx — 4라운드 D5)되거나 저장이 실패했을 때 — 이 블록과 묶음 목록을 다시
+   * 읽는다. 거절은 대개 화면이 낡았다는 뜻이다(그사이 누가 고정했거나 · 옮겼거나 · 지웠다). 다시 읽어야 이 창이
+   * 지금의 진실(고정 줄 · "이미 고정팟" 안내 · 바뀐 블록)을 그린다. 미리보기 거절 때 이것이 없으면 사람은 주황
+   * 안내만 보고, 창을 닫았다 열어도 같은 낡은 블록 · 같은 버튼을 본다.
+   * ★ 미리보기(`fixedSlotPreviewRoot`)는 **날리지 않는다** — 방금 받은 거절 문장이 말없이 바뀌면 안 되고, 날리면
+   *   거절 → 무효화 → 다시 거절이 이어진다. 블록이 실제로 바뀌면 `key` 가 바뀌어 패널이 새로 묻는다.
+   */
+  const refreshAfterFixRefusal = useCallback(
+    (partyId: string, weekKeys: readonly WeekKey[]) => {
+      void refreshRunChange(partyId, weekKeys);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.myBundles(),
+      });
+    },
+    [queryClient, refreshRunChange],
   );
 
   /**
@@ -427,7 +850,31 @@ export function RunDetailDialog({
    *   대상 개수만 보고 경로를 고른다.
    */
   const removeRuns = useMutation({
-    mutationFn: async (runIds: readonly RunId[]) => {
+    /*
+      ★ 다른 조치를 **시작하면** 고정 거절 안내(`fixRefusal`)는 지난 일이다(5라운드 F3). 보스 하나 삭제 · 빠지기 ·
+        옮기기 · 소요 시간처럼 이 블록의 키를 바꾸는 조치 뒤에 안내가 남아 있으면, 부모가 블록을 찾지 못한 순간
+        "사라진 블록" 화면이 **사용자가 한 일을 '그사이 바뀌었다' 고** 말하게 된다. 아래 mutation 모두 같다.
+    */
+    /*
+      ★ (8차 J2) **빠진 뒤의 결과(`left`)도** 지난 일이다. 빠지기가 성공해 `left` 가 선 뒤 재조회 전에 삭제까지 성공하면
+        "빠졌습니다 · 일정은 남아 있고" 와 "일정을 지웠습니다" 가 함께 말해 서로 어긋난다. 빠지기 · 다시 참가하기 자신
+        (`setSignupStatus`)은 지우지 않는다 — 다시 참가하기가 진행되는 동안 결과 화면이 서 있어야 한다.
+    */
+    onMutate: () => {
+      setFixRefusal(null);
+      setLeft(null);
+    },
+    /*
+      ★ 블록 키 · 런 수 · 닫힘 세대는 **누른 순간의 값**을 입력에 싣는다(8차 J1). 성공 콜백이 읽는 `block` 은 최신 렌더의
+        것이라, 응답 전에 닫고 다른 블록을 열었으면 **그 블록**으로 "전부 지웠나" 를 판정하고 그 창을 닫았다.
+    */
+    mutationFn: async (input: {
+      readonly runIds: readonly RunId[];
+      readonly blockKey: string;
+      readonly blockRunCount: number;
+      readonly closeGeneration: number;
+    }) => {
+      const runIds = input.runIds;
       const single = runIds.length === 1 ? runIds[0] : null;
       if (single !== undefined && single !== null) {
         const result = await removePartyRun(single);
@@ -446,7 +893,7 @@ export function RunDetailDialog({
         cancelled: result.cancelledCount,
       };
     },
-    onSuccess: (result, runIds) => {
+    onSuccess: (result, input) => {
       invalidateRunChange(result.partyId, result.weekKeys);
       setPendingRemoval(null);
       /*
@@ -463,10 +910,17 @@ export function RunDetailDialog({
         description: removalMessage(result.deleted, result.cancelled),
       });
       /*
-        묶음을 통째로 지웠으면 그릴 것이 남지 않는다 → 창을 닫는다. 보스 하나만 지웠으면
-        남은 보스가 그대로 있으므로 **창을 열어 둔다** — 연달아 손보는 흐름이 끊기지 않는다.
+        묶음을 통째로 지웠으면 그릴 것이 남지 않는다 → 창을 닫는다. 보스 하나만 지우면 여기서는 닫지 않지만, 블록 키(런 id 를
+        이은 값)가 바뀌어 재조회 뒤 부모가 그 블록을 찾지 못하므로 창은 그때 저절로 닫힌다(열어 두지 못한다).
+        ★ 닫는 것은 **사용자가 그 사이 닫지 않았을 때만**이다(`ownsDialog` — 8차 J1). 닫았다가 다른 블록을 열었으면 그 창을
+          닫으면 안 된다 — 결과는 위 토스트가 이미 말했다.
       */
-      if (block === null || runIds.length >= block.runs.length) onClose();
+      if (
+        input.runIds.length >= input.blockRunCount &&
+        ownsDialog(input.closeGeneration, input.blockKey)
+      ) {
+        closeDialog();
+      }
     },
   });
 
@@ -483,14 +937,24 @@ export function RunDetailDialog({
    *   지난 블록이면 배지만 사라진다 — 어느 쪽이든 토스트가 서버가 한 일을 말한다.
    */
   const unfix = useMutation({
-    mutationFn: (slotId: string) => endFixedSlot(slotId),
-    onSuccess: (result) => {
+    onMutate: () => {
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
+      setLeft(null);
+    },
+    // 누른 순간의 블록 키 · 주차 · 닫힘 세대를 싣는다(`removeRuns` 의 mutationFn ★ — 8차 J1).
+    mutationFn: (input: {
+      readonly slotId: string;
+      readonly blockKey: string;
+      readonly blockWeekKeys: readonly WeekKey[];
+      readonly closeGeneration: number;
+    }) => endFixedSlot(input.slotId),
+    onSuccess: (result, input) => {
       const thisWeek = getWeekKey(new Date());
       invalidateRunChange(result.partyId, [
         ...result.weekKeys,
         thisWeek,
         shiftWeekKey(thisWeek, 1),
-        ...(block === null ? [] : weekKeysOf(block.runs)),
+        ...input.blockWeekKeys,
       ]);
       void queryClient.invalidateQueries({
         queryKey: queryKeys.db.party.bundles(result.partyId),
@@ -506,7 +970,141 @@ export function RunDetailDialog({
           : "고정을 풀었습니다",
         description: unfixMessage(result),
       });
-      onClose();
+      // 사용자가 그 사이 닫았으면(다른 블록을 열었을 수 있다) 닫지 않는다 — 결과는 위 토스트가 말했다(8차 J1).
+      if (ownsDialog(input.closeGeneration, input.blockKey)) closeDialog();
+    },
+  });
+
+  /**
+   * **매주 고정**(2026-12-08) — 이 블록의 **회차**를 고정팟 규칙으로 바꾼다. 서버가 규칙을 저장하고, 그
+   * 회차의 런에 규칙 id 와 첫 회차 키를 찍고, (이미 잡혀 있던 다음 회차가 있으면 흡수하고) 다음 주를
+   * 채운다(`convertRunsToFixedSlot` 머리말). 보내는 것은 **확인창 미리보기의 `runIds`**(서버가 펼친 회차)와
+   * **확인창이 말한 값**(`expected` — 요일·시각 · 기준 주차 · 참가자 id · 흡수할 런, 3라운드 E4 · 4라운드 D6)이다. 저장되는
+   * 요일·시각 · 보스 · 참가자는 서버가 그 런들에서 읽고, 다시 펼친 결과가 보낸 것과 하나라도 다르면 409 다.
+   *
+   * ★ **창을 닫지 않는다.** 무효화 뒤 같은 블록에 "고정팟 · 매주 …" 줄과 해제 버튼이 서는 것이 성공의
+   *   증거다. 해제(`unfix`)가 창을 닫는 것과 다른 이유: 해제는 이 블록이 사라질 수 있지만, 고정은
+   *   이 블록을 그대로 둔다.
+   * ★ **재조회가 끝날 때까지 기다린다**(`onSuccess` 가 약속을 돌려주면 mutation 은 그동안 pending 이다).
+   *   기다리지 않으면 패널이 닫힌 순간 "매주 고정" 버튼이 그대로 다시 보였다가 잠시 뒤 고정 줄로
+   *   바뀐다 — 그 사이는 아무 일도 없었던 것처럼 보인다. 그동안 버튼은 "고정하는 중…" 이다.
+   * ★ 무효화(§2.4 Rule 5 — 키를 **명시**한다, 해제와 등록 창 고정 경로를 합친 범위):
+   *   · 응답의 `weekKeys`(규칙이 찍힌 첫 회차 + 흡수한 회차의 런이 걸친 시간표 주차 — 배지가 서야 하는
+   *     화면들. 서버가 회차를 펼치므로 수 23:30 → 목 00:30 회차는 실제로 두 주차다) + 서버가 만든 회차와
+   *     **각각의 다음 주**(회차 키와 시간표 주차가 다를 수 있다 — 자정 · 목 00:00 을 넘는 회차는 뒤 보스가
+   *     다음 주차에 선다) → `refreshRunChange` 가 주차마다 `runs.list` · `party.mine` · `runs.timetable` +
+   *     `dashboard` · `income`.
+   *   · `party.bundles(partyId)` · `party.myBundles()` — `/parties` 의 "고정 · 매주 …" 줄과 위의 "이미
+   *     고정팟" 판정. 둘은 서로의 접두사가 아니다(§2.4 경고).
+   * ★ 실패하면 이 블록과 묶음 목록을 다시 읽는다 — 409 는 대개 그사이 누가 고정했거나 회차가 바뀐
+   *   것이고, 재조회가 지금의 진실(고정 줄 · "이미 고정팟" 안내)을 그린다. 문장은 패널이 서버 문구 그대로
+   *   싣는다 — 거절(4xx)은 주황 안내, 실패(5xx · 네트워크)는 `ErrorState`(E7 — `FixConfirm` 머리말). 미리보기는 **다시 묻지 않는다**(`invalidateRunChange` 머리말 ★) — 문장이
+   *   "확인창을 다시 열어 주세요" 이고, 다시 열면 새로 묻는다(`previewQueryOptions` — gcTime 0).
+   */
+  const fix = useMutation({
+    onMutate: () => {
+      setLeft(null); // `removeRuns` 의 onMutate ★(8차 J2) — 거절 안내는 "매주 고정" 토글이 이미 지웠다.
+    },
+    mutationFn: (input: {
+      /** 확인창이 보여 준 미리보기 — 저장 본문의 `runIds`(서버가 펼친 회차)다. */
+      readonly preview: FixedSlotConvertPreview;
+      /** 확인창이 사람에게 말한 값(E4) — 서버가 다시 낸 값과 다르면 409 다. */
+      readonly expected: FixedSlotConvertExpected;
+      readonly blockKey: string;
+      readonly partyId: string;
+      /** 이 블록이 걸친 주차 — 실패 뒤 다시 읽을 화면. */
+      readonly weekKeys: readonly WeekKey[];
+      /** 거절 안내가 "사라진 블록" 화면에 설 때의 제목 · 설명(`FixRefusalNotice`). */
+      readonly partyName: string;
+      readonly rangeText: string;
+      /** 누른 순간의 닫힘 세대(`closeGenerationRef` — 7차 H2). 답이 왔을 때 사용자가 그 사이 닫았는지 가른다. */
+      readonly closeGeneration: number;
+    }) =>
+      convertRunsToFixedSlot({
+        runIds: input.preview.runIds,
+        expected: input.expected,
+      }),
+    onSuccess: async (result, input) => {
+      await Promise.all([
+        refreshRunChange(result.partyId, [
+          ...result.weekKeys,
+          ...result.fixed.createdWeekKeys.flatMap((occurrence) => [
+            occurrence,
+            shiftWeekKey(occurrence, 1),
+          ]),
+        ]),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.db.party.bundles(result.partyId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.db.party.myBundles(),
+        }),
+      ]);
+      setConfirmingFix(false);
+      // 저장 중에 선 거절 문장이 있으면 지운다(6차 G1) — 성공 옆에 "고정할 수 없습니다" 가 남으면 안 된다.
+      setFixRefusal(null);
+      const outcome = convertOutcome(
+        result,
+        input.expected.nextWeekBlockedWeekKey,
+      );
+      toaster.notify(outcome);
+      setFixNotice(
+        outcome.tone === "warning" && outcome.detail !== null
+          ? {
+              blockKey: input.blockKey,
+              title: outcome.title,
+              description: outcome.description,
+              detail: outcome.detail,
+            }
+          : null,
+      );
+    },
+    /*
+      ★ 거절(4xx)은 **조치 줄**에 남긴다(`FixRefusalNotice` — 5라운드 F3). 패널은 접는다 — 그 문장을 패널과 조치 줄
+        두 곳에서 말하지 않는다. 실패(5xx · 네트워크)는 패널 안의 빨간 `ErrorState` 다(고정하기를 다시 누를 수 있다).
+      ★ 답이 왔을 때 창이 **이미 그 블록을 보고 있지 않으면**(저장 중에 닫았다) 창 안에 남기지 않고 토스트로 말한다.
+        창 안에 남기면 `fixRefusal` 이 "사라진 블록" 화면을 띄워 **닫은 창이 다시 열린다.** 성공이 토스트로 말하는 것과
+        같은 길이다.
+    */
+    /*
+      ★ 실패(5xx · 네트워크)도 **패널이 접혀 있으면** 토스트로 말한다(6차 G2). 저장 중에 창을 닫았다가 같은 블록을 다시
+        열면 창은 그 블록을 보고 있지만 패널은 닫힘 규칙으로 접혀 있어, 패널 안의 `ErrorState` 가 설 자리가 없다.
+        패널이 열려 있는지는 커밋된 값(`confirmingFixRef`)으로 판단한다 — 이 클로저의 `confirmingFix` 는 누른 순간의 값이다.
+    */
+    /*
+      ★ 거절을 창 안에 남길지는 빠지기와 **같은 판정**이다(`ownsDialog` — 7차 H2, §0.2 동일 적용). 사용자가 그 사이 닫았으면
+        토스트, 닫지 않았으면 남긴다 — 블록이 저장 중에 **스스로** 사라졌어도(null) "사라진 블록" 화면이 그 문장을 말한다
+        (5라운드 F3 의 그 화면). 예전 판정(창이 그 블록을 보고 있는가)은 이 경우를 사용자가 닫은 것과 구별하지 못해 토스트로
+        흘렸다.
+    */
+    onError: (error, input) => {
+      refreshAfterFixRefusal(input.partyId, input.weekKeys);
+      const showing = shownBlockKeyRef.current === input.blockKey;
+      if (isRefusal(error)) {
+        if (!ownsDialog(input.closeGeneration, input.blockKey)) {
+          toaster.notify({
+            tone: "warning",
+            title: "고정할 수 없습니다",
+            description: error.message,
+          });
+          return;
+        }
+        setConfirmingFix(false);
+        setFixRefusal({
+          blockKey: input.blockKey,
+          sentence: error.message,
+          partyName: input.partyName,
+          rangeText: input.rangeText,
+        });
+        return;
+      }
+      if (!showing || !confirmingFixRef.current) {
+        toaster.notify({
+          tone: "error",
+          title: "고정하지 못했습니다",
+          description: failureSentence(error),
+        });
+      }
     },
   });
 
@@ -520,6 +1118,9 @@ export function RunDetailDialog({
    * ★ **클리어 연결을 건드리지 않는다.** 빠졌다 돌아와도 수익은 그대로다(`saveRunSignup` 머리말).
    */
   const setSignupStatus = useMutation({
+    onMutate: () => {
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★
+    },
     mutationFn: async (input: {
       readonly entries: readonly SignupEntry[];
       readonly status: "going" | "declined";
@@ -571,6 +1172,8 @@ export function RunDetailDialog({
       }),
     onMutate: async (input) => {
       setCharacterNotice(null);
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
+      setLeft(null);
       const targets = new Set<string>(input.runIds);
       const snapshots = await Promise.all(
         input.weekKeys.map(async (weekKey) => {
@@ -680,6 +1283,10 @@ export function RunDetailDialog({
    *    화면은 아래 `ErrorState` 로 **그대로** 보여 준다 — "실패했습니다"로 뭉개지 않는다.
    */
   const changeDuration = useMutation({
+    onMutate: () => {
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
+      setLeft(null);
+    },
     mutationFn: (input: {
       readonly runId: RunId;
       readonly durationMinutes: number;
@@ -717,8 +1324,17 @@ export function RunDetailDialog({
    *    무효화를 돌려 **화면이 진실을 보여 주게** 한다 — 성공한 척도, 실패한 척도 하지 않는다.
    */
   const moveRuns = useMutation({
+    onMutate: () => {
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
+      setLeft(null);
+    },
+    // 누른 순간의 블록(키 · 파티 · 주차)과 닫힘 세대를 싣는다(`removeRuns` 의 mutationFn ★ — 8차 J1).
     mutationFn: async (input: {
       readonly moves: readonly { readonly runId: RunId; readonly at: Date }[];
+      readonly blockKey: string;
+      readonly partyId: string;
+      readonly blockWeekKeys: readonly WeekKey[];
+      readonly closeGeneration: number;
     }) => {
       const weekKeys = new Set<WeekKey>();
       let partyId: string | null = null;
@@ -742,8 +1358,9 @@ export function RunDetailDialog({
         ⚠️ **창을 닫고 결과를 말한다.** 격자에서 블록이 움직이는 것이 곧 증거지만, 옮긴
            곳이 화면 밖(접힌 `늦은 시간` 줄)일 수 있어 아무 일도 안 일어난 것처럼 보인다.
            조용한 성공은 조용한 실패와 화면에서 구별되지 않는다(등록 창의 같은 교훈).
+        ★ 사용자가 그 사이 닫았으면 닫지 않는다 — 다른 블록을 열었으면 그 창이 닫힌다(8차 J1). 결과는 아래 토스트가 말한다.
       */
-      onClose();
+      if (ownsDialog(input.closeGeneration, input.blockKey)) closeDialog();
       const first = input.moves[0];
       toaster.notify({
         tone: "success",
@@ -754,26 +1371,92 @@ export function RunDetailDialog({
             : `${formatKstFull(first.at)} 시작 · 파티 전원의 일정이 함께 바뀝니다.`,
       });
     },
-    onError: () => {
-      // 앞의 몇 건은 이미 옮겨졌을 수 있다. 화면을 서버 진실로 수렴시킨다.
-      if (block !== null) {
-        invalidateRunChange(block.partyId, weekKeysOf(block.runs));
-      }
+    onError: (_error, input) => {
+      // 앞의 몇 건은 이미 옮겨졌을 수 있다. 화면을 서버 진실로 수렴시킨다(누른 순간의 블록 — 지금 열린 블록이 아니다).
+      invalidateRunChange(input.partyId, input.blockWeekKeys);
     },
   });
+
+  /*
+    ── 블록이 바뀌면(닫힘 포함) **오류로 끝난 요청**도 지난 일이다(5라운드 F2) ──────────────────────
+    위 렌더 중 조정과 **같은 판정**(`blockKey` 가 바뀜)이지만 effect 다. mutation 은 이 컴포넌트의 상태가 아니라
+    TanStack 의 외부 저장소라 렌더 중에 `reset()` 하면 그리는 도중에 저장소를 바꾸게 된다. 한 프레임 늦지만 그
+    프레임은 닫힌 창이거나, 닫힘에서 이미 지운 뒤 새로 연 블록이다.
+    ★ 이것 없이 두면: 참가 상태 · 소요 시간 실패의 빨간 오류는 패널에 갇혀 있지 않아 **같은 블록을 다시 열면 그대로
+      서 있다** — "매주 고정" 확인의 낡은 오류(교차 검증 F2)와 같은 꼴이다. 패널 안의 오류(해제 · 삭제 · 옮기기 ·
+      고정)는 패널을 **열 때**도 비운다(각 토글).
+    ★ **오류로 끝난 것만** 비운다. 진행 중인 요청을 비우면 그 호출에 붙인 콜백("빠진 뒤의 결과 화면" 의 다시 참가하기
+      `onSuccess`)이 끊기고, 성공한 것은 그릴 오류가 없다.
+    ★ `shownBlockKeyRef` 도 여기서 갱신한다 — 커밋된 화면이 어느 블록인지(`fix.onError` 가 묻는다).
+  */
+  useEffect(() => {
+    if (shownBlockKeyRef.current === blockKey) return;
+    shownBlockKeyRef.current = blockKey;
+    for (const mutation of [
+      removeRuns,
+      unfix,
+      fix,
+      setSignupStatus,
+      changeCharacter,
+      changeDuration,
+      moveRuns,
+    ]) {
+      if (mutation.isError) mutation.reset();
+    }
+  }, [
+    blockKey,
+    removeRuns,
+    unfix,
+    fix,
+    setSignupStatus,
+    changeCharacter,
+    changeDuration,
+    moveRuns,
+  ]);
 
   // ───────────────────────────────────────────────────────────────────────────
   // 빠진 뒤의 결과 화면 — 블록이 격자에서 사라져도 **되돌릴 길을 남긴다**(머리말 ⚠️)
   // ───────────────────────────────────────────────────────────────────────────
   if (block === null) {
-    if (left === null) return null;
+    if (left === null) {
+      /*
+        ── 사라진 블록 — 고정 거절 뒤 다시 읽었더니 이 블록이 없어졌다(5라운드 F3) ──────────────
+        ★ "같은 블록인데 키만 바뀐" 경우의 판단: 블록 키는 그 덩어리의 런 id 를 이은 것이고(`timetable-layout`),
+          부모는 **키로** 블록을 다시 찾는다(`week-timetable` 의 `openKey`). 그래서 거절 뒤 재조회로 이 덩어리에
+          런이 더해지거나 빠지면(거절 사유 "그사이 바뀜" 이 대개 이것이다) 부모가 찾지 못해 `block` 이 null 이 되고,
+          이 창은 그것을 **블록이 지워진 것과 구별할 수 없다.** 런 id 가 겹치는 블록을 찾아 이어 붙이지 않는다 —
+          거절이 말하는 바로 그 변화가 일어난 블록이라 지난 확인과 같은 것이라고 말할 근거가 없다.
+          그래서 사라진 것으로 다룬다: 패널 상태는 닫힘 규칙으로 이미 지워졌고, 거절 문장만 이 작은 화면에 남긴다.
+          아무 말 없이 창이 닫히면 누른 사람에게는 조용한 실패와 같다(옮기기 결과를 토스트로 말하는 것과 같은 교훈).
+          격자에서 새 블록을 열면 그 키가 거절의 키와 달라 위 규칙대로 지워진다.
+        ★ 사용자가 닫은 경우는 `closeDialog` 가 먼저 지우므로 이 화면이 뜨지 않는다.
+      */
+      if (fixRefusal === null) return null;
+      return (
+        <Dialog
+          open
+          onClose={closeDialog}
+          title={fixRefusal.partyName}
+          description={fixRefusal.rangeText}
+        >
+          <div className="flex flex-col gap-3">
+            <FixRefusal
+              sentence={fixRefusal.sentence}
+              onDismiss={closeDialog}
+            />
+            <p className="text-body-sm text-ink-muted">
+              다시 읽어 보니 그사이 이 일정이 바뀌었습니다. 시간표에서 다시 눌러
+              지금 상태를 확인해 주세요.
+            </p>
+          </div>
+        </Dialog>
+      );
+    }
     return (
       <Dialog
         open
-        onClose={() => {
-          setLeft(null);
-          onClose();
-        }}
+        // 결과 화면 자체의 닫기 — 결과를 이미 봤으므로 `closeDialog` 의 성공 토스트를 띄우지 않는다(7차 H3).
+        onClose={endDialog}
         title={left.partyName}
         description={left.rangeText}
       >
@@ -799,6 +1482,8 @@ export function RunDetailDialog({
               size="sm"
               disabled={setSignupStatus.isPending}
               onClick={() => {
+                // 누른 순간의 닫힘 세대(8차 J3) — 되돌리는 중에 이 화면을 닫았으면 결과를 토스트로 말한다.
+                const generation = closeGenerationRef.current;
                 setSignupStatus.mutate(
                   {
                     entries: left.entries,
@@ -807,8 +1492,25 @@ export function RunDetailDialog({
                   {
                     onSuccess: () => {
                       invalidateRunChange(left.partyId, left.weekKeys);
-                      setLeft(null);
-                      onClose();
+                      if (closeGenerationRef.current !== generation) {
+                        toaster.notify({
+                          tone: "success",
+                          title: "다시 참가했습니다",
+                          description: "이 일정이 내 시간표에 다시 나옵니다.",
+                        });
+                        return;
+                      }
+                      // 되돌렸다 — "빠졌습니다" 토스트를 띄우면 거짓이다(`endDialog` 가 `left` 를 지운다).
+                      endDialog();
+                    },
+                    onError: (error) => {
+                      // 화면이 서 있으면 아래 `ErrorState` 가 말한다. 닫혔으면 설 자리가 없다(8차 J3).
+                      if (closeGenerationRef.current === generation) return;
+                      toaster.notify({
+                        tone: "error",
+                        title: "다시 참가하지 못했습니다",
+                        description: failureSentence(error),
+                      });
                     },
                   },
                 );
@@ -821,10 +1523,7 @@ export function RunDetailDialog({
               variant="ghost"
               size="sm"
               disabled={setSignupStatus.isPending}
-              onClick={() => {
-                setLeft(null);
-                onClose();
-              }}
+              onClick={endDialog}
             >
               닫기
             </Button>
@@ -860,7 +1559,8 @@ export function RunDetailDialog({
     moveRuns.isPending ||
     changeDuration.isPending ||
     changeCharacter.isPending ||
-    unfix.isPending;
+    unfix.isPending ||
+    fix.isPending;
 
   /** 이 블록이 고정팟이면 그 규칙(활성일 때만 — `TimetableRun.fixedSlot` 머리말). */
   const fixedSlot = fixedSlotOf(runs);
@@ -942,6 +1642,8 @@ export function RunDetailDialog({
   const leaveRuns = (targetRuns: readonly TimetableRunAt[]) => {
     const entries = signupEntriesOf(targetRuns, myCharacterId);
     if (entries.length === 0) return;
+    // 누른 순간의 닫힘 세대 — 답이 왔을 때 사용자가 그 사이 닫았는지 가른다(7차 H2 · `ownsDialog`).
+    const generation = closeGenerationRef.current;
     setSignupStatus.mutate(
       { entries, status: "declined" },
       {
@@ -952,6 +1654,19 @@ export function RunDetailDialog({
             `되돌리기` 를 띄운다. 보스 하나만 빠졌으면 나머지가 남아 창이 그대로 선다.
           */
           if (entries.length >= runs.length) {
+            /*
+              ★ 결과 화면은 **사용자가 그 사이 닫지 않았을 때만** 세운다(`ownsDialog` — 7차 H2). 판정의 축은 "창이 지금 이
+                블록을 보고 있는가" 가 아니라 "사용자가 닫았는가" 다:
+                · 닫지 않음 + 창이 이 블록 → `left` 가 서고, 이어진 재조회가 블록을 지우면 결과 화면이 선다(되돌리기 흐름).
+                · 닫지 않음 + 블록이 **스스로** 사라짐(빠지는 도중 `usePostRunSync` 의 `runs.root()` 무효화가 먼저 읽음) →
+                  `left` 가 서서 곧바로 결과 화면이다. 6차의 판정(창이 이 블록인가)은 여기서 토스트로 흘려 되돌릴 길을 없앴다.
+                · 사용자가 닫음(세대가 다름) → 여기서 `left` 를 세우면 닫은 창이 "빠졌습니다" 로 다시 뜬다 → 토스트(6차 G3).
+                · 다른 블록이 열려 있음 → 그 블록을 덮지 않는다 → 토스트(모달이라 실제로는 닫음을 거친다 — `ownsDialog`).
+            */
+            if (!ownsDialog(generation, block.key)) {
+              toaster.notify(LEFT_BLOCK_TOAST);
+              return;
+            }
             setLeft({
               partyName: block.partyName,
               rangeText: formatRunGroupRange(runs, null),
@@ -981,7 +1696,7 @@ export function RunDetailDialog({
     <>
       <Dialog
         open
-        onClose={onClose}
+        onClose={closeDialog}
         title={block.partyName}
         /*
           시각 범위는 목록 화면·카톡 `!일정` 과 **같은 함수**가 만든다. 끝 시각이 마지막
@@ -1244,15 +1959,19 @@ export function RunDetailDialog({
                           title="이 보스 일정을 지웁니다"
                           className="text-error hover:text-error"
                           disabled={isBusy}
-                          onClick={() =>
+                          onClick={() => {
+                            // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
+                            setConfirmingFix(false);
+                            // 다른 보스의 삭제 확인에 지난 실패를 싣지 않는다(5라운드 F2).
+                            removeRuns.reset();
                             setPendingRemoval(
                               pendingRemoval !== null &&
                                 pendingRemoval.kind === "run" &&
                                 pendingRemoval.runId === run.runId
                                 ? null
                                 : { kind: "run", runId: run.runId },
-                            )
-                          }
+                            );
+                          }}
                         >
                           <Trash2 aria-hidden size={16} />
                         </Button>
@@ -1355,7 +2074,11 @@ export function RunDetailDialog({
                       variant="ghost"
                       size="sm"
                       disabled={isBusy}
-                      onClick={() => setConfirmingUnfix(!confirmingUnfix)}
+                      onClick={() => {
+                        // 다시 열 때 지난 시도의 오류를 보여 주지 않는다("매주 고정" 토글과 같다 — 5라운드 F2).
+                        unfix.reset();
+                        setConfirmingUnfix(!confirmingUnfix);
+                      }}
                     >
                       <PinOff aria-hidden size={16} />
                       {confirmingUnfix ? "해제 취소" : "고정 해제"}
@@ -1368,7 +2091,14 @@ export function RunDetailDialog({
                     isPending={unfix.isPending}
                     errorMessage={unfix.error?.message ?? null}
                     onCancel={() => setConfirmingUnfix(false)}
-                    onConfirm={() => unfix.mutate(fixedSlot.id)}
+                    onConfirm={() =>
+                      unfix.mutate({
+                        slotId: fixedSlot.id,
+                        blockKey: block.key,
+                        blockWeekKeys: weekKeysOf(block.runs),
+                        closeGeneration: closeGenerationRef.current,
+                      })
+                    }
                   />
                 ) : null}
               </div>
@@ -1384,7 +2114,11 @@ export function RunDetailDialog({
                     variant="secondary"
                     size="sm"
                     disabled={isBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
+                      setConfirmingFix(false);
+                      // 다시 열 때 지난 시도의 오류를 보여 주지 않는다(5라운드 F2). 진행 중이면 버튼이 막혀 있다.
+                      moveRuns.reset();
                       setMoveForm(
                         moveForm === null
                           ? {
@@ -1402,12 +2136,44 @@ export function RunDetailDialog({
                               timeText: formatKst(block.startsAt, "HH:mm"),
                             }
                           : null,
-                      )
-                    }
+                      );
+                    }}
                   >
                     <CalendarClock aria-hidden size={16} />
                     {moveForm === null ? "시각 옮기기" : "옮기기 접기"}
                   </Button>
+
+                  {/*
+                    ── 매주 고정 (2026-12-08) ─────────────────────────────────────────
+                    ★ 주 동작이 아니라 `ghost` 다(옮기기만 `secondary`). 빨강은 삭제 · 실패 전용이다(§4).
+                    ★ 그 묶음에 다른 시각의 고정팟이 있으면 **비활성**으로 두고 아래 안내가 이유를
+                      말한다. 버튼을 감추지 않는다 — 조치 줄의 자리가 바뀌지 않게.
+                    ★ **감추는** 경우는 둘이고 둘 다 누를 이유가 없을 때다: 지난 주 블록(D6) · 묶음 목록을 다
+                      읽었는데 이 묶음이 없음 = 보관된 묶음(D5). `convertible` 이 둘을 이미 뺐다.
+                    ★ 누르면 확인 패널이 열리고 **그때 서버의 미리보기를 묻는다**(`FixConfirm`). 토글 — 삭제
+                      버튼과 같은 패턴. 옮기기 폼 · 삭제 확인은 접는다.
+                  */}
+                  {convertible ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={isBusy || bundleFixedSlot !== null}
+                      onClick={() => {
+                        setMoveForm(null);
+                        setPendingRemoval(null);
+                        setFixNotice(null);
+                        // 새로 묻는다 — 지난 거절 문장은 새 미리보기가 다시 말한다(5라운드 F3).
+                        setFixRefusal(null);
+                        // 다시 열 때 지난 시도(다른 블록일 수도 있다)의 오류를 보여 주지 않는다.
+                        if (!confirmingFix) fix.reset();
+                        setConfirmingFix(!confirmingFix);
+                      }}
+                    >
+                      <Pin aria-hidden size={16} />
+                      {/* 4라운드 D8 — "고정 취소" 는 "고정 해제"(규칙을 끝낸다)로 읽혔다. 이 버튼은 확인 패널을 접을 뿐이다. */}
+                      {confirmingFix ? "매주 고정 접기" : "매주 고정"}
+                    </Button>
+                  ) : null}
 
                   <Button
                     variant="ghost"
@@ -1426,13 +2192,17 @@ export function RunDetailDialog({
                     size="sm"
                     className="text-error hover:text-error"
                     disabled={isBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
+                      setConfirmingFix(false);
+                      // 다시 열 때 지난 시도의 오류를 보여 주지 않는다(5라운드 F2).
+                      removeRuns.reset();
                       setPendingRemoval(
                         pendingRemoval !== null && pendingRemoval.kind === "block"
                           ? null
                           : { kind: "block" },
-                      )
-                    }
+                      );
+                    }}
                   >
                     <Trash2 aria-hidden size={16} />
                     {pendingRemoval !== null && pendingRemoval.kind === "block"
@@ -1440,6 +2210,17 @@ export function RunDetailDialog({
                       : "일정 삭제"}
                   </Button>
                 </div>
+
+                {/*
+                  "매주 고정" 이 막힌 이유 — 그 묶음에 이미 다른 시각의 고정팟이 있다(등록 창의 고정
+                  체크가 막히는 것과 같은 판정 · 같은 쿼리). 무엇을 하면 되는지(그 일정에서 해제)까지 말한다.
+                */}
+                {convertible && bundleFixedSlot !== null ? (
+                  <HelperText>
+                    이 묶음은 이미 고정팟입니다 · {describeFixedSlot(bundleFixedSlot)}{" "}
+                    — 바꾸려면 그 일정에서 먼저 고정 해제하세요.
+                  </HelperText>
+                ) : null}
 
                 {myCharacterId === null ? (
                   <HelperText>
@@ -1465,6 +2246,96 @@ export function RunDetailDialog({
                     detail={setSignupStatus.error.message}
                     className="py-4"
                   />
+                )}
+
+                {/*
+                  ── 매주 고정 확인 ───────────────────────────────────────
+                  ★ 보내는 것은 이 블록의 런 id(시드)뿐이고, 보스 수 · 시각은 패널이 서버 미리보기에서
+                    받아 적는다 — 블록에서 세면 내가 빠진 보스 · 자정 너머 보스가 빠진 수를 말한다(D1 · D2).
+                  ★ `key` = 블록 키. 다른 블록으로 바뀌면 패널(과 그 미리보기 쿼리)이 새로 선다.
+                */}
+                {convertible && confirmingFix ? (
+                  <FixConfirm
+                    key={block.key}
+                    seedRunIds={runs.map((run) => run.runId)}
+                    isPending={fix.isPending}
+                    // 거절(4xx)은 아래 조치 줄의 `FixRefusal` 이 말한다(`fix.onError`) — 패널에는 실패만 싣는다.
+                    error={
+                      fix.error !== null && !isRefusal(fix.error)
+                        ? fix.error
+                        : null
+                    }
+                    onCancel={() => setConfirmingFix(false)}
+                    onRefused={(sentence) => {
+                      // 패널을 접고 문장을 조치 줄로 올린다 — 다시 읽은 블록에서 버튼이 사라져도 남는다(5라운드 F3).
+                      setConfirmingFix(false);
+                      setFixRefusal({
+                        blockKey: block.key,
+                        sentence,
+                        partyName: block.partyName,
+                        rangeText: formatRunGroupRange(runs, null),
+                      });
+                      refreshAfterFixRefusal(block.partyId, weekKeysOf(runs));
+                    }}
+                    onConfirm={(preview, expected) =>
+                      fix.mutate({
+                        preview,
+                        expected,
+                        blockKey: block.key,
+                        partyId: block.partyId,
+                        weekKeys: weekKeysOf(runs),
+                        partyName: block.partyName,
+                        rangeText: formatRunGroupRange(runs, null),
+                        closeGeneration: closeGenerationRef.current,
+                      })
+                    }
+                  />
+                ) : null}
+
+                {/*
+                  ── "매주 고정" 이 **거절**됐다(5라운드 F3) ─────────────────────────────
+                  ★ `convertible` 로 가리지 않는다 — 거절 뒤 다시 읽은 블록이 이미 고정이면 버튼과 패널이 사라지는데,
+                    그때도 **왜 안 됐는지**가 여기 남아야 한다. "알겠습니다" · 다른 블록 열기 · 창 닫기 · 다시 "매주 고정" 을
+                    누르면 지워진다.
+                */}
+                {fixRefusal === null || fixRefusal.blockKey !== block.key ? null : (
+                  <FixRefusal
+                    sentence={fixRefusal.sentence}
+                    onDismiss={() => setFixRefusal(null)}
+                  />
+                )}
+
+                {/*
+                  ── 매주 고정이 **경고로** 끝났다 (`FixNotice` 머리말) ──────────────────
+                  주황 면 + 문장은 ink(§4 — 주황 본문은 AA 미달). 확인 패널이 있던 자리에 선다 —
+                  조치 줄은 움직이지 않는다.
+                */}
+                {fixNotice === null || fixNotice.blockKey !== block.key ? null : (
+                  <div
+                    role="status"
+                    className="flex flex-col gap-1 rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2"
+                  >
+                    <p className="flex items-start gap-2 text-body-sm font-semibold text-ink">
+                      <TriangleAlert
+                        aria-hidden
+                        size={16}
+                        className="mt-0.5 shrink-0 text-tertiary"
+                      />
+                      <span>{fixNotice.title}</span>
+                    </p>
+                    <p className="pl-6 text-body-sm text-ink">
+                      {fixNotice.description}
+                    </p>
+                    <p className="pl-6 text-body-sm text-ink">{fixNotice.detail}</p>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="self-start"
+                      onClick={() => setFixNotice(null)}
+                    >
+                      알겠습니다
+                    </Button>
+                  </div>
                 )}
 
                 {/* ── 시각 옮기기 폼 ──────────────────────────────────────── */}
@@ -1570,6 +2441,10 @@ export function RunDetailDialog({
                                 run.scheduledAt.getTime() + moveDeltaMs,
                               ),
                             })),
+                            blockKey: block.key,
+                            partyId: block.partyId,
+                            blockWeekKeys: weekKeysOf(block.runs),
+                            closeGeneration: closeGenerationRef.current,
                           });
                         }}
                       >
@@ -1598,7 +2473,12 @@ export function RunDetailDialog({
                     errorMessage={removeRuns.error?.message ?? null}
                     onCancel={() => setPendingRemoval(null)}
                     onConfirm={() =>
-                      removeRuns.mutate(removalTarget.map((run) => run.runId))
+                      removeRuns.mutate({
+                        runIds: removalTarget.map((run) => run.runId),
+                        blockKey: block.key,
+                        blockRunCount: block.runs.length,
+                        closeGeneration: closeGenerationRef.current,
+                      })
                     }
                   />
                 )}
@@ -1817,8 +2697,9 @@ function UnfixConfirm({
       <ul className="flex list-disc flex-col gap-1 pl-5 text-body-sm text-ink-muted">
         <li>
           이 고정팟으로 잡힌 일정 중{" "}
-          <strong className="text-ink">아직 시작하지 않은 회차</strong>를 파티
-          전원의 시간표에서 지웁니다. 고정을 걸며 처음 잡은 일정과 이 일정도
+          <strong className="text-ink">아직 시작하지 않은 회차</strong>(고정을 걸
+          때 그대로 넣은 일정도 포함)를 파티 전원의 시간표에서 지웁니다. 고정을
+          걸며 처음 잡은 일정과 이 일정도
           시작 전이면 함께 지워집니다. 이미 시작한 회차는 남은 보스까지 그대로
           둡니다.
         </li>
@@ -1827,8 +2708,9 @@ function UnfixConfirm({
           남습니다. 클리어나 드랍이 기록된 일정은 지우지 않고 취소로 남깁니다.
         </li>
         <li>
-          다음 주부터 자동으로 잡히지 않습니다. 다시 고정하려면 빈 칸을 눌러
-          고정팟을 체크해 잡아 주세요.
+          다음 주부터 자동으로 잡히지 않습니다. 다시 고정하려면 남은 일정의
+          상세에서 매주 고정을 누르거나, 빈 칸을 눌러 고정팟을 체크해 잡아
+          주세요.
         </li>
       </ul>
       {errorMessage === null ? null : (
@@ -1853,6 +2735,411 @@ function UnfixConfirm({
         >
           그대로 둡니다
         </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 서버가 판정해 **거절한** 것인가(4xx) — "지금은 할 수 없음" 이지 실패가 아니다(3라운드 E7). 이미 고정 ·
+ * 지난 주 · 같은 보스 두 번 · 묶음 없음 / 보관 · 참가자 없음 / 초과 · 그사이 바뀜 · 찾을 수 없음이 여기다.
+ * 응답이 없었던 실패(네트워크)는 `ScheduleRequestError` 가 아니므로 거절이 아니다.
+ */
+function isRefusal(error: Error): error is ScheduleRequestError {
+  return (
+    error instanceof ScheduleRequestError &&
+    error.status >= 400 &&
+    error.status < 500
+  );
+}
+
+/** 실패(5xx · 네트워크)의 문장 — 서버가 말했으면 그 문장, 응답이 없었으면 우리 문장(영문 `Failed to fetch` 를 올리지 않는다). */
+function failureSentence(error: Error): string {
+  return error instanceof ScheduleRequestError
+    ? error.message
+    : "서버에 닿지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.";
+}
+
+/**
+ * "지금은 할 수 없음" 안내 — 주황 면 + 잉크 문장(§4: 주황은 면과 아이콘, 문장은 잉크 · 14px). `ErrorState` 를
+ * 쓰지 않는다 — 그것은 빨강(실패 전용)이고 서버 문장을 `detail`(12px mono)로 그렸다(E7).
+ *
+ * ★ **한 줄**: "고정할 수 없습니다 — {서버 문장}" + "알겠습니다"(5라운드 F3). 확인 패널 밖(조치 줄 · 사라진 블록
+ *   화면)에 서므로 스스로 걷힐 길이 있어야 한다 — `FixNotice` 의 "알겠습니다" 와 같은 모양이다.
+ */
+function FixRefusal({
+  sentence,
+  onDismiss,
+}: {
+  readonly sentence: string;
+  readonly onDismiss: () => void;
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-1 rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2"
+    >
+      <p className="flex items-start gap-2 text-body-sm text-ink">
+        <TriangleAlert
+          aria-hidden
+          size={16}
+          className="mt-0.5 shrink-0 text-tertiary"
+        />
+        <span>
+          <strong className="font-semibold">고정할 수 없습니다</strong> —{" "}
+          {sentence}
+        </span>
+      </p>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="self-start"
+        onClick={onDismiss}
+      >
+        알겠습니다
+      </Button>
+    </div>
+  );
+}
+
+/** 보스 줄임말(`하스`) — 보스 마스터 상수에서 읽는다(체크리스트 화면과 같은 함수 · 같은 폴백). */
+function bossNameOf(bossDifficultyId: string): string {
+  return (
+    getBossShortName(bossDifficultyId) ??
+    getBossEntry(bossDifficultyId)?.koreanName ??
+    "이름을 모르는 보스"
+  );
+}
+
+/**
+ * 미리보기 → 저장 요청이 함께 보내는 "확인창이 말한 값"(E4). 서버가 다시 낸 값과 다르면 409 다. 참가자는 수가
+ * 아니라 사람 id 목록이다(4라운드 D6 — 한 명이 빠지고 다른 한 명이 들어오면 수는 같다).
+ */
+function expectedOf(preview: FixedSlotConvertPreview): FixedSlotConvertExpected {
+  return {
+    dayOffset: preview.dayOffset,
+    startMinute: preview.startMinute,
+    anchorWeekKey: preview.anchorWeekKey,
+    participantPersonIds: preview.participantPersonIds,
+    absorbedRunIds: preview.absorbed?.runIds ?? [],
+    // 5라운드 F1 — "그 주는 자동으로 잡지 않습니다" 도 확인창이 말한 값이다. 그사이 막힘이 풀리거나 생기면 409.
+    nextWeekBlockedWeekKey: preview.nextWeekBlocked?.weekKey ?? null,
+  };
+}
+
+/** 보스별 명단에 이름을 다 적는 상한 — 넘으면 수만 적는다(경고 한 줄이 명단 화면이 되지 않게). */
+const ROSTER_NAME_LIMIT = 6;
+
+/** 보스 한 판의 명단 — `하스: 더저, 라이언 (2명)` · 이름을 다 모르거나 많으면 `하스: 7명` · 아무도 없으면 `0명`. */
+function rosterLine(roster: FixedSlotConvertRoster): string {
+  const boss = bossNameOf(roster.bossDifficultyId);
+  if (roster.count === 0) return `${boss}: 0명`;
+  const people =
+    roster.names.length === roster.count && roster.count <= ROSTER_NAME_LIMIT
+      ? `${roster.names.join(", ")} (${String(roster.count)}명)`
+      : `${String(roster.count)}명`;
+  return `${boss}: ${people}`;
+}
+
+/**
+ * **보스마다 가는 사람이 다르다** 경고(4라운드) — 막지 않는다. 규칙은 사람 목록을 하나만 저장하므로 다음 회차부터는
+ * 모든 보스에 같은 M명이 잡히고 결정석도 M명으로 나뉜다(`createWeekRuns`). 이번 회차의 명단을 보스별로 그대로
+ * 보여 주고, 무엇이 바뀌는지를 한 문장으로 말한다 — 누가 어느 보스에서 빠졌는지 짐작해 적지 않는다.
+ * ★ 주황 면 + 잉크 문장(§4 — 주황 본문은 AA 미달) · 14px. 고정하기는 그대로 누를 수 있다.
+ */
+function RosterWarning({
+  rosters,
+  participantCount,
+}: {
+  readonly rosters: readonly FixedSlotConvertRoster[];
+  readonly participantCount: number;
+}) {
+  return (
+    <div
+      role="note"
+      className="flex flex-col gap-1 rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2"
+    >
+      <p className="flex items-start gap-2 text-body-sm font-semibold text-ink">
+        <TriangleAlert
+          aria-hidden
+          size={16}
+          className="mt-0.5 shrink-0 text-tertiary"
+        />
+        <span>이번 일정은 보스마다 가는 사람이 다릅니다</span>
+      </p>
+      <ul className="flex flex-col gap-0.5 pl-6 text-body-sm text-ink">
+        {rosters.map((roster) => (
+          <li key={roster.bossDifficultyId}>{rosterLine(roster)}</li>
+        ))}
+      </ul>
+      <p className="pl-6 text-body-sm text-ink">
+        고정하면 매주 모든 보스에 {String(participantCount)}명이 함께 잡히고,
+        결정석은 {String(participantCount)}명으로 나눠 계산됩니다.
+      </p>
+    </div>
+  );
+}
+
+/*
+  ── 회차가 이미 시작했는가 — 시계는 바깥 저장소로 읽는다(위 `subscribeToClock` 과 같은 방식) ──────────
+  렌더 중 `Date.now()` 를 직접 부르지 않는다. 다만 여기는 **창이 열려 있는 동안 바뀌어야 한다** — 시작 2분 전에
+  연 확인창이 시작 뒤에도 "이 일정까지 지워진다" 를 말하면 안 된다. 그래서 15초마다 다시 읽는다. 패널이 열려
+  있을 때만 구독한다(패널이 닫히면 컴포넌트가 사라진다). 스냅샷은 참/거짓이라 시작 시각을 넘을 때만 바뀐다.
+  ★ 서버 스냅샷은 `null`(모름) — 서버 렌더에서 이 패널은 닫혀 있다. 모를 때는 더 조심스러운 문장("이 일정까지")을 쓴다.
+*/
+const CLOCK_TICK_MS = 15_000;
+
+function subscribeToClockTick(onChange: () => void): () => void {
+  const timer = window.setInterval(onChange, CLOCK_TICK_MS);
+  return () => window.clearInterval(timer);
+}
+function readHasStarted(startsAtMs: number | null): boolean | null {
+  return startsAtMs === null ? null : Date.now() >= startsAtMs;
+}
+function readServerHasStarted(): boolean | null {
+  return null;
+}
+
+/**
+ * "매주 고정" 확인(2026-12-08) — 삭제 · 해제 확인과 **같은 모양**(패널 · 굵은 첫 줄 · 버튼 둘)이다.
+ * 테두리만 빨강이 아니다 — 지우는 동작이 아니고, 빨강은 실패 · 삭제 전용이다(§4).
+ *
+ * ── 2라운드(교차 검증 D1 · D2 · D3 · D4 · D6): **서버의 미리보기를 보여 준다** ───────────────
+ * 화면 블록은 회차가 아니다 — 내가 빠진 보스는 시간표에 없고, 자정 · 목 00:00 에서 블록이 끊긴다. 예전
+ * 패널은 블록에서 보스를 세고 시각을 읽어 "보스 2개" 라고 말한 뒤, 실제로는 그 2개만 규칙에 넣었다.
+ * 그래서 패널이 열리면 **서버에 묻는다**(`POST /fixed-slots/preview` — 쓰지 않는다). 서버가 회차를 펼친
+ * 결과를 그대로 적고, "고정하기" 는 그 `runIds` 와 **이 패널이 말한 값**(`expectedOf` — 3라운드 E4)을 보낸다.
+ * 서버는 다시 펼쳐 둘 다 같을 때만 저장한다.
+ *
+ * 상태는 셋이다:
+ *   · 묻는 중 — "확인하는 중…". 고정하기는 누를 수 없다.
+ *   · 거절(4xx) — 이미 고정 · 지난 주 · 같은 보스 두 번 · 묶음 없음 / 보관 · 참가자 0명 / 24명 초과는 실패가 아니라
+ *     "지금은 할 수 없음" 이다(E7). 문장을 **부모에게 올리고**(`onRefused(sentence)`) 이 패널은 접힌다 — 부모가
+ *     조치 줄에 "고정할 수 없습니다 — {서버 문장}" 을 남기고(`FixRefusal`, 5라운드 F3) 이 블록과 묶음 목록을 다시
+ *     읽는다(4라운드 D5: 거절은 대개 화면이 낡았다는 뜻이다). 패널 안에 두면 다시 읽은 블록이 이미 고정일 때 버튼과
+ *     함께 사라진다. 실패(5xx · 네트워크)만 이 패널의 `ErrorState`(빨강)이고, 문장은 `description`(14px)으로 싣고
+ *     다시 묻기 버튼을 단다.
+ *   · 준비 — 무엇이 일어나는지를 먼저 말한다: 언제(요일·시각) · 무엇을(보스 수) · 누구와(참가자 수), 보스마다 가는
+ *     사람이 다르면 보스별 명단과 "매주 모든 보스에 M명"(`RosterWarning` — 4라운드), 블록 밖에서 함께 고정되는
+ *     보스(이름 — E3), 흡수할 다음 회차(보스 수), 처음 자동으로 잡히는 날짜, 보스 사이 쉬는 간격이 다음 회차부터
+ *     사라지는지(E8), 그리고 **해제의 대가**(D3 · E5).
+ *
+ * ★ 요일·시각은 `describeFixedSlot` 하나가 적는다(배지 · 등록 창과 같은 문장) — 값은 미리보기의 것이다.
+ * ★ 다음 자동 생성 날짜는 기준 주차 + 1(흡수했으면 + 2)의 규칙 시각이다(D6 — "다음 주부터" 는 이번 주 블록에서만
+ *   맞는 말이었다). 쉬는 간격 문장(E8)도 같은 이유로 "다음 주부터" 대신 그 날짜를 적는다.
+ * ★ **다음 주가 겹치는 일정에 막혔으면**(`nextWeekBlocked` — 5라운드 F1) 그 주는 자동으로 잡히지 않는다. 자동 생성이
+ *   같은 파티의 겹치는 런에서 409 로 건너뛰기 때문이다(`findRunConflict`). 서버가 자동 생성과 같은 판정으로 미리 본
+ *   결과를 주황 면에 적고, 첫 자동 날짜도 + 2 로 바꾼다. 막힌 주는 흡수하지 않은 경우에만 온다(흡수했으면 그 주는 이미 이
+ *   규칙의 것이다).
+ * ★ 블록 밖 보스는 **이름으로** 나열한다(E3). 2라운드의 "(자정 너머이거나 내가 빠진 보스)" 는 이유를 짐작한 말이라,
+ *   내가 가는데 30분 넘게 떨어져 다른 블록으로 그려진 보스에서 틀렸다. 사실("이 블록 밖의 이어진 보스")만 말한다.
+ * ★ 해제의 대가를 **고정하기 전에** 말한다(D3). 해제는 **첫 보스가 아직 시작하지 않은 회차**를 치운다 — 이 회차가
+ *   시작 전이면 이 일정까지 지워지고, 이미 시작했으면 이 일정은 남고 다음 회차들만 지워진다(E5). 둘을 가르는
+ *   것은 미리보기의 회차 첫 시작(`startsAt`)과 지금이다(블록의 시작이 아니다 — 블록이 회차의 뒤 절반일 수 있다).
+ * ★ 저장 실패도 같은 갈래다. 거절(4xx — 그사이 바뀜 · 이미 고정)은 부모가 조치 줄에 남기고 이 패널을 접는다
+ *   (`fix.onError`) — 같은 내용으로 다시 눌러도 같은 답이며, 문장이 "확인창을 다시 열어 주세요" 다. 그래서 `error` 로는
+ *   **실패만** 온다(5xx · 네트워크) — 빨강이고 고정하기를 남긴다(다시 눌러 볼 수 있다).
+ * ★ 미리보기는 이 패널 **안**에서만 묻는다 — 패널이 닫히면 관찰자가 사라지고 `previewQueryOptions` 의
+ *   gcTime 0 이 답을 버린다. 다시 열면 언제나 새로 묻는다.
+ */
+function FixConfirm({
+  seedRunIds,
+  isPending,
+  error,
+  onCancel,
+  onRefused,
+  onConfirm,
+}: {
+  /** 이 블록의 런 id — 서버가 회차를 펼칠 시드. */
+  readonly seedRunIds: readonly RunId[];
+  readonly isPending: boolean;
+  /** 저장(`fix`) **실패**(5xx · 네트워크)만. 거절(4xx)은 부모가 조치 줄에 남긴다. 미리보기 실패는 이 컴포넌트가 직접 그린다. */
+  readonly error: Error | null;
+  readonly onCancel: () => void;
+  /**
+   * 미리보기가 **거절**(4xx)됐다 — 서버 문장을 넘긴다. 부모가 패널을 접고 조치 줄에 남기며(5라운드 F3) 이 블록과
+   * 묶음 목록을 다시 읽는다(4라운드 D5).
+   */
+  readonly onRefused: (sentence: string) => void;
+  readonly onConfirm: (
+    preview: FixedSlotConvertPreview,
+    expected: FixedSlotConvertExpected,
+  ) => void;
+}) {
+  const previewQuery = useQuery({
+    ...previewQueryOptions(queryKeys.db.runs.fixedSlotPreview(seedRunIds)),
+    /*
+      ★ **저장 중에는 다시 묻지 않는다**(6차 G1). 저장 중에 `runs.root()` 무효화(`usePostRunSync`) · 재연결로 미리보기가
+        다시 돌면, 서버는 이미 커밋해서 409 "이미 고정팟…" 을 주고 `onRefused` 가 패널을 접은 채 거절 문장을 세운다 —
+        이어 성공 토스트와 고정 줄이 서고 거절 문장이 그 옆에 남는다. 꺼 두면 무효화도 재연결도 이 쿼리를 다시 돌리지
+        않고, 이미 받은 미리보기는 그대로 그려진다.
+      ★ **저장이 실패해 있는 동안도** 다시 묻지 않는다(7차 H1). `staleTime: 0` 이라 실패로 pending 이 풀리는 순간 꺼져 있던
+        쿼리가 켜지면서 곧바로 다시 조회된다 — ① 네트워크 실패 뒤 그 조회도 실패하면 패널 전체가 "확인하지 못했습니다" 로
+        바뀌어 "고정하기" 를 다시 누를 길이 사라지고, ② 서버는 커밋했는데 응답만 잃었으면 409 거절 문장이 고정 줄 옆에 선다.
+        실패한 동안은 받아 둔 미리보기로 "고정하기" 를 다시 누르게 둔다. 패널을 다시 열면 `fix.reset()` 과 다시 마운트로
+        새로 묻고, 미리보기 실패의 "다시 시도"(`refetch()`)는 꺼져 있어도 동작한다.
+    */
+    enabled: !isPending && error === null,
+    // ★ 거절 알림은 요청이 거절된 **그 자리**(queryFn)에서 한 번 — 효과(useEffect)로 오류 상태를 지켜보지 않는다.
+    //   `previewQueryOptions` 는 재시도하지 않으므로 요청 한 번에 알림 한 번이다.
+    // ★ 답이 오기 전에 패널이 닫혔으면(취소 · 창 닫기 · 블록이 사라짐) 알리지 않는다(5라운드 F3). 부모가 거절 문장을
+    //   올리면 사용자가 닫은 창이 "사라진 블록" 화면으로 다시 열린다. `signal` 을 읽으면 TanStack 이 마지막 관찰자가
+    //   떠날 때 이 요청을 취소(abort)하므로 `aborted` 가 "패널이 닫혔다" 와 같다.
+    queryFn: async ({ signal }) => {
+      try {
+        return await previewFixedSlotConversion(seedRunIds);
+      } catch (cause) {
+        if (cause instanceof Error && isRefusal(cause) && !signal.aborted) {
+          onRefused(cause.message);
+        }
+        throw cause;
+      }
+    },
+  });
+  const preview = previewQuery.data;
+  const startsAtMs = preview === undefined ? null : Date.parse(preview.startsAt);
+  // ⚠️ 훅이라 아래 이른 반환들보다 **앞**이다.
+  const hasStarted = useSyncExternalStore(
+    subscribeToClockTick,
+    () => readHasStarted(startsAtMs),
+    readServerHasStarted,
+  );
+
+  const cancelButton = (
+    <Button variant="ghost" size="sm" onClick={onCancel} disabled={isPending}>
+      취소
+    </Button>
+  );
+
+  if (previewQuery.isError) {
+    const previewError = previewQuery.error;
+    // 거절은 부모가 조치 줄에 남기고 이 패널을 접는다(`onRefused`) — 접히기 전 한 번의 렌더에 같은 말을 두 번 그리지 않는다.
+    if (isRefusal(previewError)) return null;
+    return (
+      <div className="flex flex-col gap-2 rounded-md border border-primary bg-background p-pad-md">
+        <ErrorState
+          title="확인하지 못했습니다"
+          description={failureSentence(previewError)}
+          onRetry={() => void previewQuery.refetch()}
+          className="py-4"
+        />
+        <div className="flex flex-wrap gap-2">{cancelButton}</div>
+      </div>
+    );
+  }
+
+  if (preview === undefined) {
+    return (
+      <div className="flex flex-col gap-2 rounded-md border border-primary bg-background p-pad-md">
+        <p role="status" className="text-body-sm text-ink-muted">
+          확인하는 중…
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled>
+            고정하기
+          </Button>
+          {cancelButton}
+        </div>
+      </div>
+    );
+  }
+
+  const slotTime: FixedSlotTime = {
+    dayOffset: preview.dayOffset,
+    startMinute: preview.startMinute,
+  };
+  const blocked = preview.nextWeekBlocked;
+  /*
+    첫 자동 날짜 — 기준 주차 + 1. 그 주를 흡수했거나(흡수한 주 + 1) 겹치는 일정에 막혔으면(막힌 주 + 1 — 5라운드 F1)
+    한 주 뒤다. 서버는 흡수했으면 막힘을 보지 않으므로 둘은 함께 오지 않는다.
+  */
+  const nextAutoDay = occurrenceDay(
+    shiftWeekKey(
+      preview.absorbed?.weekKey ?? blocked?.weekKey ?? preview.anchorWeekKey,
+      1,
+    ),
+    slotTime,
+  );
+  const outside = preview.outsideBossDifficultyIds;
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-primary bg-background p-pad-md">
+      <p className="text-body-sm font-semibold text-ink">
+        {describeFixedSlot(slotTime)}에 보스{" "}
+        {String(preview.bossDifficultyIds.length)}개 · 참가자{" "}
+        {String(preview.participantPersonIds.length)}명으로 고정합니다.
+      </p>
+      {preview.rostersDiffer ? (
+        <RosterWarning
+          rosters={preview.rosters}
+          participantCount={preview.participantPersonIds.length}
+        />
+      ) : null}
+      {outside.length === 0 ? null : (
+        <p className="text-body-sm text-ink">
+          이 블록 밖의 이어진 보스 {String(outside.length)}개(
+          {outside.map(bossNameOf).join(" · ")})도 같은 일정이라 함께
+          고정됩니다.
+        </p>
+      )}
+      {preview.absorbed === null ? null : (
+        <p className="text-body-sm text-ink">
+          {occurrenceDay(preview.absorbed.weekKey, slotTime)} 일정(보스{" "}
+          {String(preview.absorbed.runIds.length)}개)은 이미 잡혀 있어 그대로
+          고정에 넣습니다.
+        </p>
+      )}
+      {blocked === null ? (
+        <p className="text-body-sm text-ink-muted">
+          이번 일정은 그대로 두고, {nextAutoDay}부터 매주 같은 시각에 자동으로
+          잡힙니다.
+        </p>
+      ) : (
+        <>
+          <p className="text-body-sm text-ink-muted">이번 일정은 그대로 둡니다.</p>
+          {/* 주황 면 + 잉크 문장(§4) — 첫 자동 날짜는 이 문장이 말한다(위 줄과 두 번 말하지 않는다). */}
+          <p className="flex items-start gap-2 rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2 text-body-sm text-ink">
+            <TriangleAlert
+              aria-hidden
+              size={16}
+              className="mt-0.5 shrink-0 text-tertiary"
+            />
+            <span>
+              {occurrenceDay(blocked.weekKey, slotTime)}에는 이미 잡힌 일정이
+              있어 그 주는 자동으로 잡지 않습니다. {nextAutoDay}부터 매주
+              자동으로 잡힙니다.
+            </span>
+          </p>
+        </>
+      )}
+      {preview.hasGaps ? (
+        <p className="text-body-sm text-ink">
+          {nextAutoDay}부터는 보스가 쉬는 시간 없이{" "}
+          {formatDayMinute(preview.startMinute)}부터 이어서 잡힙니다.
+        </p>
+      ) : null}
+      <p className="text-body-sm text-ink">
+        <strong className="font-semibold">고정 해제</strong>
+        {hasStarted === true
+          ? "하면 시작 전인 다음 일정들이 지워집니다(이 일정은 남습니다)."
+          : "하면 시작 전인 일정은 이 일정까지 함께 지워집니다."}
+      </p>
+      {error === null ? null : (
+        <ErrorState
+          title="고정하지 못했습니다"
+          description={failureSentence(error)}
+          className="py-4"
+        />
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          onClick={() => onConfirm(preview, expectedOf(preview))}
+          disabled={isPending}
+        >
+          {isPending ? "고정하는 중…" : "고정하기"}
+        </Button>
+        {cancelButton}
       </div>
     </div>
   );

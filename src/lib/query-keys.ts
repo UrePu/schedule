@@ -251,6 +251,26 @@ export const queryKeys = {
           participantId,
           [...runIds].sort().join("+"),
         ] as const,
+      /**
+       * → `POST /api/schedule/fixed-slots/preview` — "매주 고정" 확인창의 **미리보기**(2026-12-08).
+       *   서버가 그 블록을 회차 전체로 펼친 결과(요일·시각 · 보스 · 참가자 · 보스별 명단 · 블록 밖 보스 · 흡수할
+       *   다음 회차 · 겹침에 막힌 다음 주).
+       *
+       * ★ 런 id 를 **정렬해서** 키에 넣는다 — 같은 블록은 같은 키다(`participantCharacters` 와 같은 규약).
+       * ★ 반드시 `previewQueryOptions` 와 쓴다(staleTime 0 · gcTime 0). 이 답은 "지금 누르면 무엇이
+       *   저장되는가" 이고, 저장은 서버가 다시 펼쳐 런과 값(요일·시각 · 참가자 id · 흡수 · 막힘)이
+       *   **정확히 같을 때만** 된다. 60초 캐시로 낡은 답을 보여 주면 누르는 순간 409 를 받거나, 그보다
+       *   나쁘게 사람이 본 적 없는 회차 모양을 믿고 누르게 된다.
+       *   확인창을 열 때마다 새로 묻는 비용은 한 번의 왕복이다.
+       * ★ `runs` 밑이라 `runs.root()` 를 날리는 뮤테이션(파티 편집 · 분배 · 캐릭터 동기화 등)에 함께
+       *   걸린다 — 확인창이 열려 있으면 그때 다시 묻는다. 일정 상세 창의 런 조치는 `runs.root()` 가 아니라
+       *   `runs.list` · `runs.timetable` 을 날리므로(형제다 — §2.4), 그 목록이 `fixedSlotPreviewRoot()` 를
+       *   **명시해** 함께 날린다(소요 시간을 고치면 회차의 이어짐이 바뀐다).
+       */
+      fixedSlotPreview: (runIds: readonly RunId[]) =>
+        ["db", "runs", "fixedSlotPreview", [...runIds].sort().join("+")] as const,
+      /** 열린 미리보기 전부 — 런을 바꾼 뒤 무효화용 접두사(호출부에 배열 리터럴을 적지 않는다). */
+      fixedSlotPreviewRoot: () => ["db", "runs", "fixedSlotPreview"] as const,
     },
 
     /**
@@ -462,6 +482,36 @@ export function sessionQueryOptions<K extends DbQueryKey>(
   queryKey: K,
 ): DbQueryOptions<K> {
   return tieredDbOptions("session", queryKey);
+}
+
+export interface PreviewQueryOptions<K extends DbQueryKey>
+  extends DbQueryOptions<K> {
+  readonly gcTime: number;
+  readonly retry: false;
+}
+
+/**
+ * **쓰기 직전의 확인** — "지금 누르면 무엇이 저장되는가" 를 서버에 묻는 쿼리(2026-12-08, 고정팟 미리보기
+ * `queryKeys.db.runs.fixedSlotPreview`). 티어 표의 셋 어디에도 맞지 않아 따로 둔다.
+ *
+ * ★ staleTime **0** · gcTime **0** — 확인창을 열 때마다 새로 묻고, 닫으면 버린다. 다시 열었을 때 지난 답을
+ *   먼저 보여 주면 그 사이 바뀐 회차를 바뀌기 전 모양으로 확인하게 된다(서버는 저장 때 다시 펼쳐 다르면
+ *   409 로 막지만, 사람이 본 것이 틀렸다는 사실은 막지 못한다). 쿼리를 확인창 안에서만 쓰면 창이 닫힐 때
+ *   관찰자가 사라져 gcTime 0 이 곧바로 캐시를 지운다.
+ * ★ **다시 시도하지 않는다**(전역 기본 `retry: 1` 을 끈다). 미리보기의 4xx 는 서버의 **판정**(이미 고정 ·
+ *   지난 주 · 같은 보스 두 번 …)이라 다시 물어도 같고, 다시 묻는 동안 확인창은 "확인하는 중…" 에 머문다.
+ *   일시 오류면 확인창을 닫았다 다시 열면 된다(그때 새로 묻는다).
+ * ★ 숫자를 이 파일 밖에 적지 않는다는 규칙 3 을 지키려고 헬퍼로 둔다. 같은 성격의 쿼리가 생기면 이것을 쓴다.
+ */
+export function previewQueryOptions<K extends DbQueryKey>(
+  queryKey: K,
+): PreviewQueryOptions<K> {
+  if (queryKey[0] !== "db") {
+    throw new Error(
+      `[query-keys] 미리보기는 "db" 네임스페이스 키에만 쓸 수 있습니다. 받은 키: ${JSON.stringify(queryKey)}`,
+    );
+  }
+  return { queryKey, staleTime: 0, gcTime: 0, retry: false };
 }
 
 /** `queryKeys.nexon.*` 가 만들어 내는 키의 모양. 루트가 `"nexon"` 으로 고정된다. */

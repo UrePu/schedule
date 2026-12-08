@@ -300,6 +300,142 @@ export interface FixedSlotEndResponse {
 }
 
 /**
+ * `POST /api/schedule/fixed-slots/preview` 의 응답 본문 — "매주 고정" 확인창이 **누르기 전에** 보여 주는
+ * 것(2026-12-08 2라운드 · 3라운드 · 4라운드). 쓰기는 없다.
+ *
+ * ★ 화면 블록은 회차의 일부일 수 있다(내가 빠진 보스는 시간표에 없고, 자정 · 목 00:00 에서 블록이
+ *   끊긴다 — 교차 검증 D1 · D2). 그래서 서버가 회차를 **펼친 결과**를 돌려주고, 화면은 저장할 때
+ *   `runIds` 와 확인창이 말한 값(`FixedSlotConvertExpected`)을 그대로 보낸다 — 서버는 다시 펼쳐 둘 다 같을
+ *   때만 저장한다.
+ * ★ 요일·시각과 보스는 이 회차에서 나온 **서버의 값**이다. 확인창은 화면 블록에서 다시 계산하지 않는다.
+ */
+export interface FixedSlotConvertPreview {
+  /** 펼친 회차의 런 — 시작 시각순. 저장 요청 본문의 `runIds` 가 이것이다. */
+  readonly runIds: readonly string[];
+  /**
+   * 회차의 가장 이른 시작(ISO). 확인창의 해제 문장이 "이 일정까지 지워진다" 를 말할지 고르는 데 쓴다
+   * (3라운드 E5 — 이미 시작한 회차는 해제가 지우지 않는다).
+   */
+  readonly startsAt: string;
+  /** 규칙의 요일(KST 목요일 00:00 으로부터의 날 수). */
+  readonly dayOffset: number;
+  /** 규칙의 시각(그날 KST 00:00 으로부터의 분). */
+  readonly startMinute: number;
+  /** 첫 회차 키 — 회차의 가장 이른 시작이 속한 주. 다음 자동 생성 날짜를 적는 데 쓴다. */
+  readonly anchorWeekKey: WeekKey;
+  /** 매주 잡힐 보스(런 순서). 개수가 확인창의 "보스 N개" 다. */
+  readonly bossDifficultyIds: readonly string[];
+  /**
+   * 저장될 참가자(`going` 합집합 ∩ 지금 구성원)의 사람 id — **정렬된** 목록. 확인창의 "참가자 M명" 이 이 길이이고,
+   * 저장 요청의 `expected.participantPersonIds` 로 그대로 돌아온다(4라운드 D6 — 수만 맞춰서는 한 명이 빠지고 다른
+   * 한 명이 들어온 것을 놓친다).
+   */
+  readonly participantPersonIds: readonly string[];
+  /**
+   * 보스별 `going` 명단(런 순서). 같은 보스 두 번은 미리보기 앞에서 400 이라 보스 id 가 겹치지 않는다.
+   * `names` 는 `party_participants.display_name`(신청 순서) — 이름을 못 읽은 사람은 빠지므로 수는 `count` 로 센다.
+   */
+  readonly rosters: readonly FixedSlotConvertRoster[];
+  /**
+   * 보스마다 가는 사람이 다른가(4라운드) — 어느 보스의 명단이든 회차 전체 `going` 합집합과 다르면 참. 확인창이
+   * "고정하면 매주 모든 보스에 M명이 함께 잡히고 결정석은 M명으로 나뉜다" 를 경고한다(막지 않는다).
+   */
+  readonly rostersDiffer: boolean;
+  /**
+   * 보고 있던 블록 **밖**에서 함께 고정되는 런의 보스(런 순서) — 내가 빠진 보스 · 자정 너머 보스 · 시간표가
+   * 30분 넘게 띄워 다른 블록으로 그린 보스(3라운드 E3). 확인창이 이름으로 나열한다.
+   */
+  readonly outsideBossDifficultyIds: readonly string[];
+  /**
+   * 보스 사이에 쉬는 간격(> 0분)이 있는가(3라운드 E8). 매주 자동 생성은 첫 보스 시각부터 빈틈없이 이어
+   * 붙이므로, 참이면 확인창이 "다음 회차부터는 쉬는 시간 없이 이어서 잡힌다" 를 말한다.
+   */
+  readonly hasGaps: boolean;
+  /**
+   * 이미 손으로 잡혀 있어 고정에 넣을 다음 회차(D4 — 흡수). 없으면 `null`. `runIds` 는 저장 요청의
+   * `expected.absorbedRunIds` 로 돌아온다 — 흡수도 확인창이 말한 그대로일 때만 저장한다.
+   */
+  readonly absorbed: {
+    readonly weekKey: WeekKey;
+    readonly runIds: readonly string[];
+  } | null;
+  /**
+   * 흡수하지 않는 다음 회차(기준 주차 + 1 — 자동 생성 창 안일 때만)를 자동 생성이 만들려 하면 **파티 일정 겹침에
+   * 막혀 그 주를 건너뛰는가**(5라운드 F1). 막히면 그 주, 아니면 `null`. 흡수하면 언제나 `null` 이다(그 주는 이미
+   * 있다). 확인창은 이것으로 "그 주는 자동으로 잡지 않습니다 · 다음 주부터" 를 말하고 첫 자동 날짜를 바꿔 적는다.
+   * 저장 요청의 `expected.nextWeekBlockedWeekKey` 로 돌아온다.
+   */
+  readonly nextWeekBlocked: { readonly weekKey: WeekKey } | null;
+}
+
+/** 미리보기의 보스 한 판 명단(`FixedSlotConvertPreview.rosters`). */
+export interface FixedSlotConvertRoster {
+  readonly bossDifficultyId: string;
+  /** 그 런에 `going` 인 사람의 표시 이름(신청 순서). */
+  readonly names: readonly string[];
+  /** 그 런에 `going` 인 사람 수(0 이면 아무도 안 간다). */
+  readonly count: number;
+}
+
+/**
+ * "매주 고정" 저장 요청이 함께 보내는 **확인창이 말한 값**(3라운드 E4). 서버는 회차를 다시 펼쳐 낸 값과 하나라도
+ * 다르면 409 "일정이 그사이 바뀌었습니다. 확인창을 다시 열어 주세요." 로 막는다.
+ *
+ * ★ 런 id 집합만 맞춰서는 모자랐다 — 같은 런이라도 그사이 누가 시각을 옮겼거나(요일·시각 · 기준 주차) 참가
+ *   신청이 바뀌었으면(참가자) 사람이 확인한 것과 다른 규칙이 저장된다.
+ * ★ 참가자는 **수가 아니라 사람 id 목록**이다(4라운드 D6). 3라운드는 수만 맞춰, 한 명이 빠지고 다른 한 명이
+ *   들어온 저장을 통과시켰다.
+ * ★ `absorbedRunIds` 는 2라운드가 남긴 빈틈(흡수는 저장 때 다시 찾아 확인창과 어긋날 수 있었다)을 같은 방식으로
+ *   닫는다. 흡수가 없으면 빈 배열이다.
+ */
+export interface FixedSlotConvertExpected {
+  readonly dayOffset: number;
+  readonly startMinute: number;
+  readonly anchorWeekKey: WeekKey;
+  /** 미리보기의 `participantPersonIds` 그대로(정렬된 사람 id). 서버는 집합으로 맞춰 본다. */
+  readonly participantPersonIds: readonly string[];
+  readonly absorbedRunIds: readonly string[];
+  /** 미리보기의 `nextWeekBlocked?.weekKey ?? null`(5라운드 F1) — 그사이 막힘이 생기거나 풀렸으면 409 다. */
+  readonly nextWeekBlockedWeekKey: WeekKey | null;
+}
+
+/** `POST /api/schedule/fixed-slots` 의 요청 본문. */
+export interface FixedSlotConvertRequest {
+  /** 미리보기의 `runIds`(펼친 회차). */
+  readonly runIds: readonly string[];
+  readonly expected: FixedSlotConvertExpected;
+}
+
+/**
+ * `POST /api/schedule/fixed-slots` 의 응답 본문 — 일정 상세의 **"매주 고정"**(이미 잡힌 회차 →
+ * 고정팟, 2026-12-08). 201 이면 규칙이 저장되고 그 회차의 런에 찍혔다.
+ *
+ * ★ `fixed` 는 등록 경로의 결과(`FixedSlotRegistration`)와 **같은 모양**에서 `error` 만 뺀 것이다 —
+ *   전환은 런을 새로 만들지 않으므로 "런은 잡혔지만 규칙은 저장하지 못했다" 가 없다. 저장이 실패하면
+ *   그냥 4xx/5xx 다.
+ * ★ 시각 · 기준 주차 · 흡수한 회차를 함께 싣는다(교차 검증 D6) — 결과 문구가 "다음 주부터" 가 아니라
+ *   **실제 다음 날짜**(`M/d부터`)를 말해야 하고, 다음 주 블록을 고정했으면 첫 자동 생성은 그다음 주다.
+ */
+export interface FixedSlotConvertResponse {
+  readonly slotId: string;
+  readonly partyId: string;
+  /** 규칙의 요일(목=0 … 수=6). */
+  readonly dayOffset: number;
+  /** 규칙의 시각(분). */
+  readonly startMinute: number;
+  /** 첫 회차 키(`anchor_week_key`). */
+  readonly anchorWeekKey: WeekKey;
+  /** 흡수한 다음 회차의 키(기준 주차 + 1). 흡수하지 않았으면 `null`. */
+  readonly absorbedWeekKey: WeekKey | null;
+  /**
+   * 규칙이 찍힌 런(첫 회차 + 흡수한 회차)이 걸친 시간표 주차 — 배지가 서야 하는 화면들. 서버가 회차를
+   * 펼치므로 회차가 목 00:00 을 넘으면 실제로 둘이 된다.
+   */
+  readonly weekKeys: readonly WeekKey[];
+  readonly fixed: Omit<FixedSlotRegistration, "error">;
+}
+
+/**
  * 등록 창이 `fixed: true` 로 보냈을 때의 결과(`POST .../runs` 응답의 `fixed`).
  *
  * ★ `error` 가 있으면 **이번 주 런은 만들어졌지만 규칙은 저장되지 않았다.** 응답은 그래도

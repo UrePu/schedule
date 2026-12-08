@@ -17,8 +17,10 @@ export {
   createPartyBundle,
   createPartyRun,
   createPartyRunBundle,
-  // 고정팟(2026-12-08) — 등록 결과를 버리지 않는 묶음 등록 · 고정 해제.
+  // 고정팟(2026-12-08) — 이미 잡힌 회차를 고정으로 바꾸기(미리보기 → 저장) · 등록 결과를 버리지 않는 묶음 등록 · 고정 해제.
+  convertRunsToFixedSlot,
   endFixedSlot,
+  previewFixedSlotConversion,
   fetchMyTimetable,
   fetchMyRunCharacters,
   fetchMyBundles,
@@ -46,6 +48,8 @@ export {
   updatePartyBundle,
   updatePartyRoster,
   updatePartyRun,
+  // 서버가 응답한 실패(상태 코드 포함) — 거절(4xx)과 실패(5xx)를 갈라 그리는 화면이 본다.
+  ScheduleRequestError,
 } from "./schedule-queries";
 export type {
   CreateRunBody,
