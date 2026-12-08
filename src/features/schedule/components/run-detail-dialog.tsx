@@ -32,6 +32,7 @@ import {
   Input,
   Label,
   StatusChip,
+  type ToastInput,
   useToaster,
 } from "@/components/ui";
 import {
@@ -231,12 +232,60 @@ type PendingRemoval =
   | { readonly kind: "run"; readonly runId: RunId };
 
 /**
+ * ═════════════════════════════════════════════════════════════════════════════
+ * 상세 창의 **모든 조치**가 누른 순간에 싣는 것 (비동기 경합 정리 — R1)
+ * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * 응답은 사용자가 창을 닫거나 다른 블록을 연 **뒤에** 올 수 있다. 그때 콜백이 최신 렌더의
+ * `block` · `runs` 를 읽으면 **다른 블록**으로 판정하고, 그 블록을 무효화하고, 그 창에 결과를
+ * 그린다(6~8차에 조치마다 하나씩 다시 나온 결함). 그래서 결과를 다루는 데 필요한 것은 전부
+ * 누른 순간에 입력으로 싣고, 콜백은 **입력(`variables`)만** 읽는다:
+ *   · `blockKey` · `closeGeneration` — 결과가 **창을 움직여도** 되는가(`ownsDialog` — 세대 포함), 결과를 **창 안에
+ *     그려도** 되는가(`isBlockShown` — 키만, 2차 K2),
+ *     그리고 그 오류를 지금 블록에 그려도 되는가(렌더 가드 — `variables.blockKey`).
+ *   · `partyId` · `weekKeys` — 무효화할 화면. 응답을 기다리지 않는 값이라 **실패해도** 쓸 수
+ *     있다(R2 — 무효화는 훅 수준 `onSettled` 가 성공 · 실패 모두에서 한다).
+ * 이 창의 mutation 은 전부 이것을 입력에 넣는다. 새 조치를 더할 때도 같다.
+ * ⚠️ 콜백 안의 `X.reset()` 은 관찰자의 **지금** 요청을 비운다 — 같은 조치가 겹쳐 있으면 새 요청을 떼어낼 수 있지만,
+ *    요청이 도는 동안 모든 조치가 막혀 있어(`isBusy`) 겹칠 수 없다.
+ */
+interface DialogActionContext {
+  readonly blockKey: string;
+  readonly closeGeneration: number;
+  readonly partyId: string;
+  readonly weekKeys: readonly WeekKey[];
+}
+
+/** 이 창의 mutation 일곱의 이름 — `clearOtherErrors` 가 "자기 외" 를 가른다(3차 M1). */
+type DialogMutationName =
+  | "removeRuns"
+  | "unfix"
+  | "fix"
+  | "setSignupStatus"
+  | "changeCharacter"
+  | "changeDuration"
+  | "moveRuns";
+
+/**
+ * 일곱 mutation 을 한 줄로 다루려고 보는 부분 — "블록이 바뀌면" effect(2차 K1) · 실패 자리(`panelOpen` — 4차 N1) ·
+ * `clearOtherErrors`(3차 M1).
+ */
+interface SettledMutation {
+  readonly isError: boolean;
+  readonly error: Error | null;
+  readonly variables: { readonly blockKey: string } | undefined;
+  readonly reset: () => void;
+}
+
+/**
  * 방금 빠진 일정 — **블록이 사라진 뒤에도 되돌릴 수 있게** 들고 있는 스냅샷.
  *
  * 런 id 와 **런마다의** 캐릭터만 담는다. 블록 객체를 통째로 들면 재조회 때 낡은 명단을 계속
  * 보여 주게 되는데(머리말 `openKey` 와 같은 함정), 되돌리기에 필요한 것은 이것뿐이다.
  */
 interface LeftSnapshot {
+  /** 빠진 블록의 키 — 다시 참가하기의 입력(R1)이고, 그 실패를 이 결과 화면에만 그린다(R5). */
+  readonly blockKey: string;
   readonly partyName: string;
   readonly rangeText: string;
   readonly entries: readonly SignupEntry[];
@@ -261,6 +310,8 @@ interface LeftSnapshot {
  *   사라져 "왜 시간이 바뀌었지"가 다시 미궁이 된다.
  */
 interface DurationNotice {
+  /** 고친 블록의 키 — 응답 전에 다른 블록을 열었으면 그 블록의 일로 읽히면 안 된다(R5 · `CharacterNotice` 와 같다). */
+  readonly blockKey: string;
   readonly bossName: string;
   readonly minutes: number;
   readonly shift: RunDurationShift | null;
@@ -389,6 +440,66 @@ const LEFT_BLOCK_TOAST = {
   title: "이 일정에서 빠졌습니다",
   description: "나만 빠집니다. 일정 자체는 남아 있고, 내 시간표에서만 사라집니다.",
 } as const;
+
+/**
+ * 상세 창의 조치 이름 — 실패를 말하는 문구를 고르는 열쇠(아래 표). mutation 하나에 하나이고, 참가 상태만 둘로
+ * 갈린다(빠지기 · 다시 참가하기 — 같은 mutation 이지만 사람에게는 다른 일이다).
+ */
+type DialogAction =
+  | "removeRuns"
+  | "unfix"
+  | "fix"
+  | "leave"
+  | "rejoin"
+  | "changeCharacter"
+  | "changeDuration"
+  | "moveRuns";
+
+/**
+ * 조치마다 **실패 제목은 여기 한 곳**이다(2차 K1). 창 안의 오류 · 창 밖 토스트(R4) · "블록이 스스로 사라짐" 토스트(K1)가
+ * 같은 말을 해야 한다 — 세 곳에 따로 적으면 반드시 갈라진다. 상태가 아니라 상수다.
+ */
+const ACTION_FAILURE_TITLE: Readonly<Record<DialogAction, string>> = {
+  removeRuns: "일정을 지우지 못했습니다",
+  unfix: "고정을 풀지 못했습니다",
+  fix: "고정하지 못했습니다",
+  leave: "참가 상태를 바꾸지 못했습니다",
+  rejoin: "다시 참가하지 못했습니다",
+  changeCharacter: "캐릭터를 바꾸지 못했습니다",
+  changeDuration: "소요 시간을 바꾸지 못했습니다",
+  moveRuns: "시각을 옮기지 못했습니다",
+};
+
+/** "매주 고정" 이 **거절**(4xx)됐을 때의 제목 — 실패가 아니라 "지금은 할 수 없음" 이다(E7). 조치 줄 · 토스트가 같이 쓴다. */
+const FIX_REFUSED_TITLE = "고정할 수 없습니다";
+
+/** 참가 상태 mutation 의 입력(`status`) → 조치 이름. */
+function signupAction(status: "going" | "declined"): DialogAction {
+  return status === "going" ? "rejoin" : "leave";
+}
+
+/**
+ * 조치 실패를 **창 밖에서** 말하는 토스트 — 창 안에 그릴 자리가 없을 때(R4)와, 창 안에 그렸는데 다시 읽은 블록이 스스로
+ * 사라져 창이 닫혔을 때(2차 K1 — `blockVanished`) 둘 다 이것을 쓴다.
+ * ★ "매주 고정" 의 거절(4xx)만 주황 · `FIX_REFUSED_TITLE` 이다(E7). 나머지는 빨강이다(§4 — 실패).
+ * ★ 사라진 경우는 **왜 창이 닫혔는지**를 덧붙인다. 그 말이 없으면 사용자는 창이 닫힌 것을 보고 성공했다고 믿는다
+ *   (보스 3개 삭제가 404 로 실패했는데 그 전 것은 이미 지워져, 다시 읽은 블록의 키가 바뀐 경우).
+ */
+function actionFailureToast(
+  action: DialogAction,
+  error: Error,
+  blockVanished: boolean,
+): ToastInput {
+  const refused = action === "fix" && isRefusal(error);
+  const sentence = failureSentence(error);
+  return {
+    tone: refused ? "warning" : "error",
+    title: refused ? FIX_REFUSED_TITLE : ACTION_FAILURE_TITLE[action],
+    description: blockVanished
+      ? `${sentence} 일정이 그사이 바뀌어 창을 닫았습니다. 시간표에서 지금 상태를 확인해 주세요.`
+      : sentence,
+  };
+}
 
 /** 회차 날짜 — 주차 키(`2026-W51`)는 사람이 읽는 말이 아니다. 그 주의 규칙 시각을 `M/d` 로 적는다. */
 function occurrenceDay(weekKey: WeekKey, slotTime: FixedSlotTime): string {
@@ -601,14 +712,10 @@ export function RunDetailDialog({
   const [confirmingUnfix, setConfirmingUnfix] = useState(false);
   /** "매주 고정" 확인 패널이 열려 있는가(2026-12-08). 옮기기 폼 · 삭제 확인과 **함께 열리지 않는다.** */
   const [confirmingFix, setConfirmingFix] = useState(false);
-  /**
-   * `confirmingFix` 의 **커밋된 값**(6차 G2). 저장 실패가 돌아왔을 때 패널이 아직 열려 있는지 묻는다 — `fix.onError` 의
-   * 클로저는 누른 순간의 값을 들고 있어, 그 사이 창을 닫았다 다시 열어 패널이 접혔어도 "열려 있다" 고 읽는다.
-   */
-  const confirmingFixRef = useRef(confirmingFix);
-  useEffect(() => {
-    confirmingFixRef.current = confirmingFix;
-  }, [confirmingFix]);
+  /*
+    ★ (3차 M2) 예전의 `confirmingFixRef`(저장 실패가 왔을 때 패널이 열려 있는가 — 6차 G2)는 없앴다. 저장 실패는 이제
+      패널이 열려 있으면 그 안, 아니면 조치 줄 위에 그리므로(`panelOpen` — 4차 N1) 콜백이 패널 상태를 물을 일이 없다.
+  */
   const [fixNotice, setFixNotice] = useState<FixNotice | null>(null);
   const [fixRefusal, setFixRefusal] = useState<FixRefusalNotice | null>(null);
 
@@ -616,19 +723,36 @@ export function RunDetailDialog({
 
   /**
    * 이 창이 **지금 그리고 있는** 블록 키 — 커밋된 값(아래 mutation 정리 effect 가 갱신한다). 비동기 응답이
-   * "아직 그 블록을 보고 있는가" 를 물을 때 쓴다(`fix.onError`). 렌더 중에는 읽지 않는다.
+   * "아직 그 블록을 보고 있는가" 를 물을 때 쓴다(`ownsDialog` · `isBlockShown`). 렌더 중에는 읽지 않는다.
    */
   const shownBlockKeyRef = useRef(blockKey);
 
   /**
-   * **사용자가 창을 닫은 횟수**("닫힘 세대" — 7차 H2). `endDialog` 만 올린다. 비동기 응답은 요청을 보낸 순간의 값과 비교해
+   * **사용자가 창을 닫은 횟수**("닫힘 세대" — 7차 H2). `endDialog` 와 언마운트(아래 effect)만 올린다. 비동기 응답은 요청을 보낸 순간의 값과 비교해
    * "그 사이 사용자가 닫았는가" 를 묻는다. `shownBlockKeyRef` 만으로는 이 둘을 가를 수 없다 — 사용자가 닫아도, 블록이
    * **스스로** 사라져도(재조회로 키가 바뀌거나 내가 빠짐) 창의 블록은 똑같이 null 이다.
    */
   const closeGenerationRef = useRef(0);
 
+  /*
+    ★ **언마운트도 닫힘이다** — 세대를 올리고 "보이는 블록" 을 비운다. 언마운트는 창이 화면에서 사라졌다는 뜻인데, 사용자가
+      시간표 화면을 떠난 경우만이 아니다: **같은 화면 안에서도** 격자가 그 주의 일정을 다시 읽는 동안 `WeekTimetable` 은
+      Skeleton 을 돌려주고 이 창을 내린다(`layout === null` — `week-timetable` 의 이른 반환, 2차 K6). 훅 수준 콜백은
+      언마운트 뒤에도 돈다(TanStack `Mutation.execute`). 둘을 그대로 두면 사라진 뒤 온 결과를 `ownsDialog` · `isBlockShown`
+      이 "창이 그 블록을 보고 있다" 로 읽어 창 안에 그리려다(그릴 창이 없다) **조용히 버린다.** 비우면 창 밖 갈래(토스트 —
+      알림 영역은 앱 루트에 있다)로 간다.
+  */
+  useEffect(
+    () => () => {
+      closeGenerationRef.current += 1;
+      shownBlockKeyRef.current = null;
+    },
+    [],
+  );
+
   /**
-   * 비동기 응답을 **창 안에** 남겨도 되는가(7차 H2) — 보낸 뒤 사용자가 닫지 않았고(세대 같음), 창이 지금 그 블록이거나 그
+   * 비동기 응답이 **창을 움직여도** 되는가 — 창 닫기 · 결과 화면(`left`) · "사라진 블록" 화면(`fixRefusal`)(7차 H2 · 2차
+   * K2). 창 안에 **그리기만** 하는 것은 아래 `isBlockShown` 이다. 보낸 뒤 사용자가 닫지 않았고(세대 같음), 창이 지금 그 블록이거나 그
    * 블록이 스스로 사라져 비었다(null — "빠진 뒤의 결과 화면" · "사라진 블록" 화면이 설 자리다).
    * ★ **다른 블록이 열려 있으면 거짓**이다 — 지난 블록의 결과 화면이 지금 블록을 덮으면 안 된다. 실제로는 이 창이 모달이라
    *   다른 블록을 열려면 먼저 닫아야 하고(세대가 오른다), 부모는 블록을 **키로** 다시 찾으므로 재조회로 키가 바뀐 블록은
@@ -644,6 +768,26 @@ export function RunDetailDialog({
   };
 
   /**
+   * **그리기** 판정 — 그 블록의 본 화면이 지금 보이는가(2차 K2). 창 안에 **그리는** 것(조치 줄 · 확인 패널의 오류, 소요
+   * 시간 · 캐릭터 · 고정 경고 안내)은 이것 하나로 묻는다. 거짓이면 그릴 자리가 없으므로 **토스트로 말하고 그 mutation 을
+   * 비운다**(R4) — 조용히 사라지지도, 나중에 연 블록에 서지도 않게.
+   * ★ **닫힘 세대를 보지 않는다.** A 를 닫았다가 **A 를 다시 연** 경우도 참이다 — 그 결과는 지금 보이는 바로 그 블록의
+   *   것이고, 토스트로 빼면 모달(top layer) 아래에 깔려 보이지 않는다(`CharacterNotice` 머리말). 세대는 **창을 움직이는**
+   *   판정(`ownsDialog`)에만 쓴다 — 사용자가 닫은 창을 다시 띄우면 안 되기 때문이다.
+   * ⚠️ 렌더 중에 부르지 않는다(ref 를 읽는다) — mutation 콜백에서만 쓴다.
+   */
+  const isBlockShown = (key: string): boolean =>
+    shownBlockKeyRef.current === key;
+
+  /** 누른 순간의 블록과 닫힘 세대(`DialogActionContext` — R1). ⚠️ 이벤트 핸들러에서만 부른다(ref 를 읽는다). */
+  const actionContextOf = (target: TimetableBlock): DialogActionContext => ({
+    blockKey: target.key,
+    closeGeneration: closeGenerationRef.current,
+    partyId: target.partyId,
+    weekKeys: weekKeysOf(target.runs),
+  });
+
+  /**
    * **창을 끝내는 길**(7차 H3에서 둘로 갈랐다) — 결과 화면의 버튼(닫기 · 다시 참가하기 · 그 화면의 닫기 단추)이 부른다.
    * 사용자 닫힘의 나머지 길은 아래 `closeDialog` 이고, 그것도 결국 이것을 지난다.
    * ★ 닫힘 세대를 올린다(`closeGenerationRef`).
@@ -654,17 +798,31 @@ export function RunDetailDialog({
    *   선다 — 그 경우는 이 함수를 지나지 않으므로 되돌리기 흐름은 그대로다.
    */
   /*
-   * ★ 결과 화면에서 "다시 참가하기" 가 **실패한 채** 닫으면 그 오류를 비운다(8차 J3). 결과 화면은 블록이 없는(null) 채로
-   *   닫히므로 "블록이 바뀌면 오류를 비운다" effect 가 돌지 않고, 다음에 연 블록의 조치 영역에 지난 실패가 선다.
-   *   이벤트 핸들러에서 부르므로 렌더 중 저장소 변경이 아니다. 진행 중인 요청은 비우지 않는다(호출별 콜백이 끊긴다).
-   * ★ `useCallback` 이 아니라 평범한 함수다 — `setSignupStatus` 는 아래에서 선언되므로 의존성 배열에 넣으면 렌더 중에
-   *   선언 전 접근이 된다. 본문은 부를 때만 읽으므로 문제가 없다.
+   * ★ **오류로 끝난 요청을 전부 조용히 비운다**(8차 J3 의 참가 상태 하나 → 2차 K1 에서 일곱 모두). 사용자가 닫았으면 그
+   *   오류는 창 안에서 이미 봤다. 그리고 이것이 아래 "블록이 바뀌면" effect 의 **판정 전제**다 — 그 effect 가 블록이 사라진
+   *   순간 오류로 남아 있는 요청을 보면, 사용자가 닫은 것이 아니라 블록이 **스스로** 사라진 것이므로 토스트로 말한다.
+   *   (결과 화면은 블록이 null 인 채로 닫혀 닫는 순간에는 그 effect 가 돌지 않는다 — 키가 null 그대로다. 다음 블록을 열 때
+   *   (null → B)는 돌지만 그린 **뒤**라, 그 한 프레임은 렌더 가드 R5 가 막는다.)
+   *   이벤트 핸들러에서 부르므로 렌더 중 저장소 변경이 아니다. 진행 중인 요청은 비우지 않는다 — 그 결과는 훅 수준 콜백이
+   *   닫힘 세대를 보고 토스트로 말한다(R4).
+   * ★ `useCallback` 이 아니라 평범한 함수다 — mutation 들은 아래에서 선언되므로 의존성 배열에 넣으면 렌더 중에 선언 전
+   *   접근이 된다. 본문은 부를 때만 읽으므로 문제가 없다.
    */
   const endDialog = () => {
     closeGenerationRef.current += 1;
     setFixRefusal(null);
     setLeft(null);
-    if (setSignupStatus.isError) setSignupStatus.reset();
+    for (const mutation of [
+      removeRuns,
+      unfix,
+      fix,
+      setSignupStatus,
+      changeCharacter,
+      changeDuration,
+      moveRuns,
+    ]) {
+      if (mutation.isError) mutation.reset();
+    }
     onClose();
   };
 
@@ -677,6 +835,47 @@ export function RunDetailDialog({
   const closeDialog = () => {
     if (left !== null) toaster.notify(LEFT_BLOCK_TOAST);
     endDialog();
+  };
+
+  /**
+   * **새 조치를 시작하면 지난 실패는 이미 본 것이다**(3차 M1) — 모든 조치의 `onMutate` 가 자기 외 mutation 중 오류로 끝난
+   * 것을 비운다. 창 안 오류의 수명 규칙: **사용자가 그 창에서 다른 일을 하기 전까지만** 산다(나머지 반은 접는 버튼 —
+   * "그대로 둡니다" · "취소" · "알겠습니다" 가 자기 mutation 의 실패를 비운다).
+   * ★ 이것이 없으면: 소요 시간 409 를 본 뒤 보스 하나를 지워 블록 키가 바뀌면, "블록이 바뀌면" effect 가 남은 409 를 보고
+   *   "그사이 바뀌어 창을 닫았습니다" 로 **이미 본 실패를 다시** 말했다. 이제 그 effect 가 보는 오류는 마지막 조치의, 아직
+   *   접지 않은 실패뿐이다 — 그 조치 때문에 블록이 사라졌으니 말하는 것이 맞다.
+   * ★ 캐릭터 실패는 mutation 오류와 따로 창 아래 안내(`characterNotice`)로도 서므로 그것도 걷는다.
+   * ★ `endDialog` 와 같은 이유로 평범한 함수다(mutation 들이 아래에서 선언된다). `onMutate` 는 누른 순간에 돌므로 읽는 값은
+   *   그때의 것이다.
+   */
+  const clearOtherErrors = (self: DialogMutationName) => {
+    const named: readonly (readonly [DialogMutationName, SettledMutation])[] =
+      [
+        ["removeRuns", removeRuns],
+        ["unfix", unfix],
+        ["fix", fix],
+        ["setSignupStatus", setSignupStatus],
+        ["changeCharacter", changeCharacter],
+        ["changeDuration", changeDuration],
+        ["moveRuns", moveRuns],
+      ];
+    for (const [name, mutation] of named) {
+      if (name !== self && mutation.isError) mutation.reset();
+    }
+    if (self !== "changeCharacter" && characterNotice?.tone === "error") {
+      setCharacterNotice(null);
+    }
+  };
+
+  /**
+   * 다른 조치를 **시작하면** 빠진 뒤의 결과(`left`)는 지난 일이다(8차 J2) — 그러나 말없이 지우면 빠지기의 성공이 아무 말
+   * 없이 사라진다: 빠지기가 성공해 `left` 가 선 뒤 재조회가 블록을 지우기 **전에** 소요 시간 · 캐릭터 · 옮기기 · 고정 ·
+   * 해제를 누르면 결과 화면도 토스트도 없다. 그래서 `closeDialog` 와 같은 성공 토스트를 띄우고 지운다.
+   * ★ `removeRuns` 는 이것을 쓰지 않는다(그 `onMutate` 머리말). `onMutate` 는 누른 순간에 돌므로 `left` 는 그때의 값이다.
+   */
+  const retireLeft = () => {
+    if (left !== null) toaster.notify(LEFT_BLOCK_TOAST);
+    setLeft(null);
   };
 
   /*
@@ -856,30 +1055,38 @@ export function RunDetailDialog({
         "사라진 블록" 화면이 **사용자가 한 일을 '그사이 바뀌었다' 고** 말하게 된다. 아래 mutation 모두 같다.
     */
     /*
-      ★ (8차 J2) **빠진 뒤의 결과(`left`)도** 지난 일이다. 빠지기가 성공해 `left` 가 선 뒤 재조회 전에 삭제까지 성공하면
-        "빠졌습니다 · 일정은 남아 있고" 와 "일정을 지웠습니다" 가 함께 말해 서로 어긋난다. 빠지기 · 다시 참가하기 자신
-        (`setSignupStatus`)은 지우지 않는다 — 다시 참가하기가 진행되는 동안 결과 화면이 서 있어야 한다.
+      ★ 빠진 뒤의 결과(`left`)는 **누를 때가 아니라 성공했을 때** 지운다(2차 K3 — 8차 J2 를 고쳤다). 빠지기가 성공해 `left`
+        가 선 뒤 재조회 전에 삭제를 누른 경우:
+        · **묶음 전체** 삭제 성공 → 빠지기의 결과는 삭제로 대체된다. 삭제 토스트가 서버가 한 일을 말하므로 결과 화면을
+          세우지 않는다(`onSuccess` — "빠졌습니다 · 일정은 남아 있고" 와 "일정을 지웠습니다" 가 함께 말하면 어긋난다).
+        · **보스 하나** 삭제 성공 → `left` 를 남기되 지운 런을 되돌리기 입력에서 뺀다(3차 M3 · 4차 N3 — `onSuccess`).
+          나머지 일정에서 빠진 사실과 되돌리기는 여전히 참이다.
+        · 삭제 실패 → `left` 가 남는다. 빠지기는 실제로 성공했으므로 재조회가 블록을 지우면 결과 화면이 서는 것이 맞다.
+          삭제 실패는 창 안(삭제 확인이 열려 있으면 그 안, 접혀 있으면 조치 줄 위 — 4차 N1)이나 "블록이 바뀌면" effect 의
+          토스트가 말한다(2차 K1).
+        누를 때 지우던 예전에는 삭제가 실패하면 빠지기의 성공이 결과 화면도 토스트도 없이 사라졌다.
+      ★ 그래서 여기만 `retireLeft` 를 쓰지 않는다. 나머지 조치는 누를 때 `retireLeft` 다 — 그 조치들의 결과는 빠지기를
+        대체하지 않으므로 빠지기의 성공을 먼저 말하고 지운다.
     */
     onMutate: () => {
+      clearOtherErrors("removeRuns"); // 지난 실패는 이미 본 것이다(3차 M1 — `clearOtherErrors` 머리말)
       setFixRefusal(null);
-      setLeft(null);
     },
     /*
-      ★ 블록 키 · 런 수 · 닫힘 세대는 **누른 순간의 값**을 입력에 싣는다(8차 J1). 성공 콜백이 읽는 `block` 은 최신 렌더의
-        것이라, 응답 전에 닫고 다른 블록을 열었으면 **그 블록**으로 "전부 지웠나" 를 판정하고 그 창을 닫았다.
+      ★ 블록 키 · 런 수 · 닫힘 세대는 **누른 순간의 값**을 입력에 싣는다(8차 J1 · `DialogActionContext` — R1). 콜백이 최신
+        렌더의 `block` 을 읽으면, 응답 전에 닫고 다른 블록을 열었을 때 **그 블록**으로 "전부 지웠나" 를 판정하고 그 창을 닫는다.
     */
-    mutationFn: async (input: {
-      readonly runIds: readonly RunId[];
-      readonly blockKey: string;
-      readonly blockRunCount: number;
-      readonly closeGeneration: number;
-    }) => {
+    mutationFn: async (
+      input: DialogActionContext & {
+        readonly runIds: readonly RunId[];
+        readonly blockRunCount: number;
+      },
+    ) => {
       const runIds = input.runIds;
       const single = runIds.length === 1 ? runIds[0] : null;
       if (single !== undefined && single !== null) {
         const result = await removePartyRun(single);
         return {
-          partyId: result.partyId,
           weekKeys: [result.weekKey] as readonly WeekKey[],
           deleted: result.outcome === "deleted" ? 1 : 0,
           cancelled: result.outcome === "cancelled" ? 1 : 0,
@@ -887,15 +1094,12 @@ export function RunDetailDialog({
       }
       const result = await removePartyRuns(runIds);
       return {
-        partyId: result.partyId,
         weekKeys: result.weekKeys,
         deleted: result.deletedCount,
         cancelled: result.cancelledCount,
       };
     },
     onSuccess: (result, input) => {
-      invalidateRunChange(result.partyId, result.weekKeys);
-      setPendingRemoval(null);
       /*
         ★ **서버가 실제로 무엇을 했는지**를 그대로 옮긴다. 취소는 기록이 남고 삭제는
           사라진다 — "처리했습니다" 로 뭉뚱그리면 사용자는 자기 수익 기록이 어떻게
@@ -912,15 +1116,50 @@ export function RunDetailDialog({
       /*
         묶음을 통째로 지웠으면 그릴 것이 남지 않는다 → 창을 닫는다. 보스 하나만 지우면 여기서는 닫지 않지만, 블록 키(런 id 를
         이은 값)가 바뀌어 재조회 뒤 부모가 그 블록을 찾지 못하므로 창은 그때 저절로 닫힌다(열어 두지 못한다).
-        ★ 닫는 것은 **사용자가 그 사이 닫지 않았을 때만**이다(`ownsDialog` — 8차 J1). 닫았다가 다른 블록을 열었으면 그 창을
-          닫으면 안 된다 — 결과는 위 토스트가 이미 말했다.
+        ★ 창(확인 패널 · 닫기)은 **사용자가 그 사이 닫지 않았을 때만** 건드린다(`ownsDialog` — 8차 J1 · R3). 닫았다가 다른
+          블록을 열었으면 그 창을 닫으면 안 된다 — 결과는 위 토스트가 이미 말했다.
       */
-      if (
-        input.runIds.length >= input.blockRunCount &&
-        ownsDialog(input.closeGeneration, input.blockKey)
-      ) {
-        closeDialog();
+      if (!ownsDialog(input.closeGeneration, input.blockKey)) return;
+      setPendingRemoval(null);
+      /*
+        묶음 **전체**를 지웠을 때만 빠지기의 결과(`left`)를 걷는다(3차 M3) — `endDialog` 가 창을 끝내며 함께 지운다. `closeDialog`
+        가 아니다: 그것은 `left` 를 보고 "빠졌습니다" 토스트를 띄우는데, 결과는 위 삭제 토스트가 이미 말했다.
+      */
+      if (input.runIds.length >= input.blockRunCount) {
+        endDialog();
+        return;
       }
+      /*
+        보스 하나만 지웠으면 `left` 를 남기되 **지운 런을 되돌리기 입력에서 뺀다**(4차 N3). 남겨 두면 결과 화면의 "다시
+        참가하기" 가 없는 런에 참가를 보내 404 · 400 으로 실패하고, 되돌릴 길이 영영 막힌다. 다 빠졌으면 되돌릴 것이 없다.
+        ★ 함수형 갱신이다 — 콜백이 보는 `left` 는 마지막 렌더의 값이다.
+        ★ `rangeText`(결과 화면 머리의 시각 범위)는 고치지 않는다 — 지운 보스의 시각이 범위 끝에 남을 수 있다(받아들임).
+      */
+      const removed = new Set<RunId>(input.runIds);
+      setLeft((current) => {
+        if (current === null) return null;
+        const entries = current.entries.filter(
+          (entry) => !removed.has(entry.runId),
+        );
+        if (entries.length === current.entries.length) return current;
+        return entries.length === 0 ? null : { ...current, entries };
+      });
+    },
+    /*
+      그 블록이 보이면 창이 말한다 — 삭제 확인이 열려 있으면 그 안, 접혀 있으면 조치 줄 위(R5 · 4차 N1). 아니면 토스트로 말하고 비운다(R4). 창 안에 남긴 실패는, 이어진 재조회로
+      블록이 스스로 사라지면 "블록이 바뀌면" effect 가 토스트로 옮긴다(2차 K1 — 앞의 것은 이미 지워져 키가 바뀐 경우).
+    */
+    onError: (error, input) => {
+      if (isBlockShown(input.blockKey)) return;
+      toaster.notify(actionFailureToast("removeRuns", error, false));
+      removeRuns.reset();
+    },
+    // 무효화는 성공 · 실패 모두 여기서 한다(R2) — 누른 순간의 블록 주차 + 응답이 말한 주차.
+    onSettled: (result, _error, input) => {
+      invalidateRunChange(input.partyId, [
+        ...input.weekKeys,
+        ...(result?.weekKeys ?? []),
+      ]);
     },
   });
 
@@ -938,31 +1177,14 @@ export function RunDetailDialog({
    */
   const unfix = useMutation({
     onMutate: () => {
-      setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
-      setLeft(null);
+      clearOtherErrors("unfix"); // 3차 M1
+      setFixRefusal(null); // `removeRuns` 의 onMutate ★
+      retireLeft(); // 빠지기의 성공을 말없이 지우지 않는다(`retireLeft`)
     },
-    // 누른 순간의 블록 키 · 주차 · 닫힘 세대를 싣는다(`removeRuns` 의 mutationFn ★ — 8차 J1).
-    mutationFn: (input: {
-      readonly slotId: string;
-      readonly blockKey: string;
-      readonly blockWeekKeys: readonly WeekKey[];
-      readonly closeGeneration: number;
-    }) => endFixedSlot(input.slotId),
+    // 누른 순간의 블록과 닫힘 세대를 싣는다(`DialogActionContext` — R1).
+    mutationFn: (input: DialogActionContext & { readonly slotId: string }) =>
+      endFixedSlot(input.slotId),
     onSuccess: (result, input) => {
-      const thisWeek = getWeekKey(new Date());
-      invalidateRunChange(result.partyId, [
-        ...result.weekKeys,
-        thisWeek,
-        shiftWeekKey(thisWeek, 1),
-        ...input.blockWeekKeys,
-      ]);
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.db.party.bundles(result.partyId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.db.party.myBundles(),
-      });
-      setConfirmingUnfix(false);
       toaster.notify({
         tone: "success",
         title: result.alreadyEnded
@@ -970,8 +1192,35 @@ export function RunDetailDialog({
           : "고정을 풀었습니다",
         description: unfixMessage(result),
       });
-      // 사용자가 그 사이 닫았으면(다른 블록을 열었을 수 있다) 닫지 않는다 — 결과는 위 토스트가 말했다(8차 J1).
-      if (ownsDialog(input.closeGeneration, input.blockKey)) closeDialog();
+      // 사용자가 그 사이 닫았으면(다른 블록을 열었을 수 있다) 창을 건드리지 않는다 — 결과는 위 토스트가 말했다(8차 J1 · R3).
+      if (!ownsDialog(input.closeGeneration, input.blockKey)) return;
+      setConfirmingUnfix(false);
+      closeDialog();
+    },
+    // 그 블록이 보이면 창이 말한다 — 해제 확인이 열려 있으면 그 안, 아니면 조치 줄 위(R5 · 2차 K1 · 4차 N1). 아니면 토스트로 말하고 비운다(R4).
+    onError: (error, input) => {
+      if (isBlockShown(input.blockKey)) return;
+      toaster.notify(actionFailureToast("unfix", error, false));
+      unfix.reset();
+    },
+    /*
+      ★ 무효화는 성공 · 실패 모두 여기서 한다(R2 — 범위는 머리말 그대로). 실패도 날린다: 거절은 대개 그사이 누가 풀었거나
+        회차가 바뀌었다는 뜻이고, 다시 읽어야 이 창이 지금의 진실을 그린다. 응답의 주차는 성공에서만 있다.
+    */
+    onSettled: (result, _error, input) => {
+      const thisWeek = getWeekKey(new Date());
+      invalidateRunChange(input.partyId, [
+        ...input.weekKeys,
+        thisWeek,
+        shiftWeekKey(thisWeek, 1),
+        ...(result?.weekKeys ?? []),
+      ]);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.bundles(input.partyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.myBundles(),
+      });
     },
   });
 
@@ -997,36 +1246,46 @@ export function RunDetailDialog({
    *   · `party.bundles(partyId)` · `party.myBundles()` — `/parties` 의 "고정 · 매주 …" 줄과 위의 "이미
    *     고정팟" 판정. 둘은 서로의 접두사가 아니다(§2.4 경고).
    * ★ 실패하면 이 블록과 묶음 목록을 다시 읽는다 — 409 는 대개 그사이 누가 고정했거나 회차가 바뀐
-   *   것이고, 재조회가 지금의 진실(고정 줄 · "이미 고정팟" 안내)을 그린다. 문장은 패널이 서버 문구 그대로
-   *   싣는다 — 거절(4xx)은 주황 안내, 실패(5xx · 네트워크)는 `ErrorState`(E7 — `FixConfirm` 머리말). 미리보기는 **다시 묻지 않는다**(`invalidateRunChange` 머리말 ★) — 문장이
+   *   것이고, 재조회가 지금의 진실(고정 줄 · "이미 고정팟" 안내)을 그린다. 문장은 서버 문구 그대로 싣는다 —
+   *   거절(4xx)은 조치 줄의 주황 안내(`FixRefusal`), 실패(5xx · 네트워크)는 빨간 `ErrorState` 로 확인 패널이 열려
+   *   있으면 그 안 고정하기 위, 접혀 있으면 조치 줄 위다(E7 · 4차 N1). 실패는 블록이 아직 고정이 아닐 때만 그린다
+   *   (4차 N4 — `panelOpen` 머리말). 미리보기는 **다시 묻지 않는다**(`invalidateRunChange` 머리말 ★) — 문장이
    *   "확인창을 다시 열어 주세요" 이고, 다시 열면 새로 묻는다(`previewQueryOptions` — gcTime 0).
    */
   const fix = useMutation({
     onMutate: () => {
-      setLeft(null); // `removeRuns` 의 onMutate ★(8차 J2) — 거절 안내는 "매주 고정" 토글이 이미 지웠다.
+      clearOtherErrors("fix"); // 3차 M1
+      retireLeft(); // `retireLeft`(8차 J2 · 말없이 지우지 않는다) — 거절 안내는 "매주 고정" 토글이 이미 지웠다.
     },
-    mutationFn: (input: {
-      /** 확인창이 보여 준 미리보기 — 저장 본문의 `runIds`(서버가 펼친 회차)다. */
-      readonly preview: FixedSlotConvertPreview;
-      /** 확인창이 사람에게 말한 값(E4) — 서버가 다시 낸 값과 다르면 409 다. */
-      readonly expected: FixedSlotConvertExpected;
-      readonly blockKey: string;
-      readonly partyId: string;
-      /** 이 블록이 걸친 주차 — 실패 뒤 다시 읽을 화면. */
-      readonly weekKeys: readonly WeekKey[];
-      /** 거절 안내가 "사라진 블록" 화면에 설 때의 제목 · 설명(`FixRefusalNotice`). */
-      readonly partyName: string;
-      readonly rangeText: string;
-      /** 누른 순간의 닫힘 세대(`closeGenerationRef` — 7차 H2). 답이 왔을 때 사용자가 그 사이 닫았는지 가른다. */
-      readonly closeGeneration: number;
-    }) =>
+    // 누른 순간의 블록과 닫힘 세대를 싣는다(`DialogActionContext` — R1).
+    mutationFn: (
+      input: DialogActionContext & {
+        /** 확인창이 보여 준 미리보기 — 저장 본문의 `runIds`(서버가 펼친 회차)다. */
+        readonly preview: FixedSlotConvertPreview;
+        /** 확인창이 사람에게 말한 값(E4) — 서버가 다시 낸 값과 다르면 409 다. */
+        readonly expected: FixedSlotConvertExpected;
+        /** 거절 안내가 "사라진 블록" 화면에 설 때의 제목 · 설명(`FixRefusalNotice`). */
+        readonly partyName: string;
+        readonly rangeText: string;
+      },
+    ) =>
       convertRunsToFixedSlot({
         runIds: input.preview.runIds,
         expected: input.expected,
       }),
+    /*
+      ★ 성공의 무효화는 **여기서 기다린다**(머리말 — 재조회가 끝날 때까지 "고정하는 중…"). `onSettled` 로 옮기면 아래 창 갱신이
+        재조회보다 먼저 돌아 그 의도가 깨진다. `onSuccess` 도 훅 수준이라 창이 언마운트돼도 돈다 — R2 의 이유(호출별 콜백은
+        끊긴다)가 걸리지 않는다. 누른 순간의 블록 주차(`input.weekKeys`)를 함께 날려 `onSettled` 가 성공에서 할 일을 남기지
+        않는다. 실패의 무효화는 `onSettled` 가 한다.
+      ★ 창 안의 것(패널 접기 · 거절 문장 지우기)은 사용자가 그 사이 닫지 않았을 때만 쓴다(`ownsDialog` — R3). 재조회를
+        기다리는 동안 닫을 수 있으므로 기다린 **뒤에** 묻는다. 경고 안내는 **그리는** 것이라 `isBlockShown` 이다(2차 K2 — 다시
+        연 같은 블록에도 선다). 아니면 위 토스트가 같은 말을 했다. 토스트는 늘 띄운다.
+    */
     onSuccess: async (result, input) => {
       await Promise.all([
-        refreshRunChange(result.partyId, [
+        refreshRunChange(input.partyId, [
+          ...input.weekKeys,
           ...result.weekKeys,
           ...result.fixed.createdWeekKeys.flatMap((occurrence) => [
             occurrence,
@@ -1034,77 +1293,75 @@ export function RunDetailDialog({
           ]),
         ]),
         queryClient.invalidateQueries({
-          queryKey: queryKeys.db.party.bundles(result.partyId),
+          queryKey: queryKeys.db.party.bundles(input.partyId),
         }),
         queryClient.invalidateQueries({
           queryKey: queryKeys.db.party.myBundles(),
         }),
       ]);
-      setConfirmingFix(false);
-      // 저장 중에 선 거절 문장이 있으면 지운다(6차 G1) — 성공 옆에 "고정할 수 없습니다" 가 남으면 안 된다.
-      setFixRefusal(null);
       const outcome = convertOutcome(
         result,
         input.expected.nextWeekBlockedWeekKey,
       );
       toaster.notify(outcome);
-      setFixNotice(
-        outcome.tone === "warning" && outcome.detail !== null
-          ? {
-              blockKey: input.blockKey,
-              title: outcome.title,
-              description: outcome.description,
-              detail: outcome.detail,
-            }
-          : null,
-      );
+      if (ownsDialog(input.closeGeneration, input.blockKey)) {
+        setConfirmingFix(false);
+        // 저장 중에 선 거절 문장이 있으면 지운다(6차 G1) — 성공 옆에 "고정할 수 없습니다" 가 남으면 안 된다.
+        setFixRefusal(null);
+      }
+      if (isBlockShown(input.blockKey)) {
+        setFixNotice(
+          outcome.tone === "warning" && outcome.detail !== null
+            ? {
+                blockKey: input.blockKey,
+                title: outcome.title,
+                description: outcome.description,
+                detail: outcome.detail,
+              }
+            : null,
+        );
+      }
     },
     /*
       ★ 거절(4xx)은 **조치 줄**에 남긴다(`FixRefusalNotice` — 5라운드 F3). 패널은 접는다 — 그 문장을 패널과 조치 줄
-        두 곳에서 말하지 않는다. 실패(5xx · 네트워크)는 패널 안의 빨간 `ErrorState` 다(고정하기를 다시 누를 수 있다).
-      ★ 답이 왔을 때 창이 **이미 그 블록을 보고 있지 않으면**(저장 중에 닫았다) 창 안에 남기지 않고 토스트로 말한다.
-        창 안에 남기면 `fixRefusal` 이 "사라진 블록" 화면을 띄워 **닫은 창이 다시 열린다.** 성공이 토스트로 말하는 것과
-        같은 길이다.
-    */
-    /*
-      ★ 실패(5xx · 네트워크)도 **패널이 접혀 있으면** 토스트로 말한다(6차 G2). 저장 중에 창을 닫았다가 같은 블록을 다시
-        열면 창은 그 블록을 보고 있지만 패널은 닫힘 규칙으로 접혀 있어, 패널 안의 `ErrorState` 가 설 자리가 없다.
-        패널이 열려 있는지는 커밋된 값(`confirmingFixRef`)으로 판단한다 — 이 클로저의 `confirmingFix` 는 누른 순간의 값이다.
-    */
-    /*
-      ★ 거절을 창 안에 남길지는 빠지기와 **같은 판정**이다(`ownsDialog` — 7차 H2, §0.2 동일 적용). 사용자가 그 사이 닫았으면
-        토스트, 닫지 않았으면 남긴다 — 블록이 저장 중에 **스스로** 사라졌어도(null) "사라진 블록" 화면이 그 문장을 말한다
-        (5라운드 F3 의 그 화면). 예전 판정(창이 그 블록을 보고 있는가)은 이 경우를 사용자가 닫은 것과 구별하지 못해 토스트로
-        흘렸다.
+        두 곳에서 말하지 않는다. 실패(5xx · 네트워크)는 빨간 `ErrorState` 다 — 패널이 열려 있으면 그 안 고정하기 위, 접혀
+        있으면 조치 줄 위(4차 N1). 패널은 열린 채 남아 고정하기를 다시 누를 수 있다.
+      ★ 거절을 창 안에 남길지는 두 판정의 합이다. ① 그 블록이 보이면(`isBlockShown` — 다시 연 같은 블록 포함, 2차 K2) 조치
+        줄에 그린다. ② 사용자가 닫지 않았는데 블록이 저장 중에 **스스로** 사라졌으면(`ownsDialog` — 7차 H2) "사라진 블록"
+        화면이 그 문장을 말한다(5라운드 F3 의 그 화면). 둘 다 아니면(사용자가 닫음) 토스트다 — 거기서 `fixRefusal` 을
+        세우면 "사라진 블록" 화면이 떠 닫은 창이 다시 열린다.
+      ★ 실패(5xx · 네트워크)는 그 블록이 보이면 창이 말한다 — **패널이 접혀 있어도**(창을 닫았다 같은 블록을 다시 열면
+        패널은 접힌다) 조치 줄 위 공통 자리가 받는다(3차 M2 · 4차 N1). 예전에는 패널 안에만 그려서 그 경우 설 자리가 없어
+        모달 아래 토스트로 빠졌다. 아니면 토스트다.
+      ★ 창 밖으로 말한 실패는 비운다(R4) — 남겨 두면 다음에 연 블록의 패널이 지난 실패를 그린다(렌더 가드 R5 가 한 번 더 막는다).
     */
     onError: (error, input) => {
-      refreshAfterFixRefusal(input.partyId, input.weekKeys);
-      const showing = shownBlockKeyRef.current === input.blockKey;
       if (isRefusal(error)) {
-        if (!ownsDialog(input.closeGeneration, input.blockKey)) {
-          toaster.notify({
-            tone: "warning",
-            title: "고정할 수 없습니다",
-            description: error.message,
+        if (
+          isBlockShown(input.blockKey) ||
+          ownsDialog(input.closeGeneration, input.blockKey)
+        ) {
+          setConfirmingFix(false);
+          setFixRefusal({
+            blockKey: input.blockKey,
+            sentence: error.message,
+            partyName: input.partyName,
+            rangeText: input.rangeText,
           });
           return;
         }
-        setConfirmingFix(false);
-        setFixRefusal({
-          blockKey: input.blockKey,
-          sentence: error.message,
-          partyName: input.partyName,
-          rangeText: input.rangeText,
-        });
+        toaster.notify(actionFailureToast("fix", error, false));
+        fix.reset();
         return;
       }
-      if (!showing || !confirmingFixRef.current) {
-        toaster.notify({
-          tone: "error",
-          title: "고정하지 못했습니다",
-          description: failureSentence(error),
-        });
-      }
+      if (isBlockShown(input.blockKey)) return;
+      toaster.notify(actionFailureToast("fix", error, false));
+      fix.reset();
+    },
+    // 실패(거절 포함)의 무효화 — 이 블록과 묶음 목록을 다시 읽는다(머리말 ★ · R2). 성공의 무효화는 `onSuccess` 가 기다리며 했다.
+    onSettled: (_result, error, input) => {
+      if (error === null) return;
+      refreshAfterFixRefusal(input.partyId, input.weekKeys);
     },
   });
 
@@ -1119,12 +1376,28 @@ export function RunDetailDialog({
    */
   const setSignupStatus = useMutation({
     onMutate: () => {
+      clearOtherErrors("setSignupStatus"); // 3차 M1
       setFixRefusal(null); // `removeRuns` 의 onMutate ★
     },
-    mutationFn: async (input: {
-      readonly entries: readonly SignupEntry[];
-      readonly status: "going" | "declined";
-    }) => {
+    /*
+      ★ 빠지기 · 다시 참가하기의 결과는 **훅 수준** 콜백이 다룬다(R2). 예전에는 호출마다 콜백을 붙였는데, 호출별 콜백은
+        관찰자가 붙어 있을 때만 불려(TanStack `MutationObserver` — 언마운트 · `reset()` 뒤에는 끊긴다) 화면을 떠나면 무효화가
+        빠졌다. 그리고 빠지기에는 실패 콜백이 없어 닫은 뒤의 실패가 조용히 사라졌다.
+    */
+    mutationFn: async (
+      input: DialogActionContext & {
+        readonly entries: readonly SignupEntry[];
+        readonly status: "going" | "declined";
+        /**
+         * 묶음 **전체**에서 빠질 때 결과 화면("빠졌습니다 · 다시 참가하기")의 제목 — 블록이 격자에서 사라지므로 누른 순간에
+         * 잡아 둔다. 보스 하나만 빠질 때 · 다시 참가하기는 `null`.
+         */
+        readonly leftScreen: {
+          readonly partyName: string;
+          readonly rangeText: string;
+        } | null;
+      },
+    ) => {
       for (const entry of input.entries) {
         await saveRunSignup({
           runId: entry.runId,
@@ -1133,6 +1406,86 @@ export function RunDetailDialog({
         });
       }
       return input;
+    },
+    onSuccess: (_result, input) => {
+      if (input.status === "going") {
+        /*
+          다시 참가하기(결과 화면) — 되돌렸으니 창을 끝낸다. "빠졌습니다" 토스트를 띄우면 거짓이다(`endDialog` 가 `left` 를
+          지운다). 그 사이 닫았으면 끝낼 창이 없다 — 결과를 토스트로 말한다(8차 J3).
+        */
+        if (ownsDialog(input.closeGeneration, input.blockKey)) {
+          endDialog();
+          return;
+        }
+        toaster.notify({
+          tone: "success",
+          title: "다시 참가했습니다",
+          description: "이 일정이 내 시간표에 다시 나옵니다.",
+        });
+        return;
+      }
+      if (input.leftScreen === null) {
+        /*
+          보스 하나만 빠진 경우. 블록은 남지만 **그 보스만 조용히 사라지므로**
+          무엇이 일어났는지 말해 준다 — 되돌리기는 파티 관리의 내 캐릭터 설정이
+          아니라 이 일정 자체를 다시 잡는 길뿐이라, 최소한 사실은 남겨야 한다.
+        */
+        toaster.notify({
+          tone: "success",
+          title: "이 보스에서 빠졌습니다",
+          description:
+            "나만 빠집니다. 일정 자체는 남아 있고, 내 시간표에서만 사라집니다.",
+        });
+        return;
+      }
+      /*
+        묶음 전체에서 빠졌으면 블록이 격자에서 사라진다 → 결과 화면으로 넘어가 `되돌리기` 를 띄운다.
+        ★ 결과 화면은 **사용자가 그 사이 닫지 않았을 때만** 세운다(`ownsDialog` — 7차 H2). 판정의 축은 "창이 지금 이
+          블록을 보고 있는가" 가 아니라 "사용자가 닫았는가" 다:
+          · 닫지 않음 + 창이 이 블록 → `left` 가 서고, 이어진 재조회가 블록을 지우면 결과 화면이 선다(되돌리기 흐름).
+          · 닫지 않음 + 블록이 **스스로** 사라짐(빠지는 도중 `usePostRunSync` 의 `runs.root()` 무효화가 먼저 읽음) →
+            `left` 가 서서 곧바로 결과 화면이다. 6차의 판정(창이 이 블록인가)은 여기서 토스트로 흘려 되돌릴 길을 없앴다.
+          · 사용자가 닫음(세대가 다름 — 언마운트 포함) → 여기서 `left` 를 세우면 닫은 창이 "빠졌습니다" 로 다시 뜬다 →
+            토스트(6차 G3).
+          · 다른 블록이 열려 있음 → 그 블록을 덮지 않는다 → 토스트(모달이라 실제로는 닫음을 거친다 — `ownsDialog`).
+      */
+      if (!ownsDialog(input.closeGeneration, input.blockKey)) {
+        toaster.notify(LEFT_BLOCK_TOAST);
+        return;
+      }
+      setLeft({
+        blockKey: input.blockKey,
+        partyName: input.leftScreen.partyName,
+        rangeText: input.leftScreen.rangeText,
+        entries: input.entries,
+        weekKeys: input.weekKeys,
+        partyId: input.partyId,
+      });
+    },
+    /*
+      ★ 실패는 창이 그것을 그릴 수 있으면 창이 말한다(R5): 빠지기는 그 블록의 조치 줄 위(`isBlockShown` · 4차 N1), 다시 참가하기는 결과
+        화면(`ownsDialog` — 결과 화면은 블록이 null 인 채로 서고, 사용자가 닫으면 다시 열 길이 없다). 아니면 토스트로 말하고
+        비운다(R4). 예전에는 빠지기에 실패
+        콜백이 없어 닫은 뒤의 실패가 사라졌고, 다시 참가하기는 토스트만 띄우고 비우지 않아 다음에 연 블록에 같은 실패가
+        한 번 더 섰다.
+    */
+    onError: (error, input) => {
+      const drawable =
+        input.status === "going"
+          ? ownsDialog(input.closeGeneration, input.blockKey)
+          : isBlockShown(input.blockKey);
+      if (drawable) return;
+      toaster.notify(
+        actionFailureToast(signupAction(input.status), error, false),
+      );
+      setSignupStatus.reset();
+    },
+    /*
+      ★ 무효화는 성공 · 실패 모두 여기서 한다(R2). 런마다 한 번씩 저장하므로 **중간에 실패하면 앞의 것만 바뀐 상태**다 —
+        실패해도 화면을 서버 진실로 수렴시킨다. 주차는 누른 순간의 블록 것(결과 화면이면 빠질 때 잡아 둔 것)이다.
+    */
+    onSettled: (_result, _error, input) => {
+      invalidateRunChange(input.partyId, input.weekKeys);
     },
   });
 
@@ -1156,24 +1509,25 @@ export function RunDetailDialog({
    *    같은 범위). `invalidateRunChange` 는 그 키를 모른다.
    */
   const changeCharacter = useMutation({
-    mutationFn: (input: {
-      readonly runIds: readonly RunId[];
-      readonly participantId: string;
-      readonly isMe: boolean;
-      readonly candidate: RunCharacterCandidate;
-      readonly partyId: string;
-      readonly weekKeys: readonly WeekKey[];
-      readonly blockKey: string;
-    }) =>
+    // 누른 순간의 블록과 닫힘 세대를 싣는다(`DialogActionContext` — R1).
+    mutationFn: (
+      input: DialogActionContext & {
+        readonly runIds: readonly RunId[];
+        readonly participantId: string;
+        readonly isMe: boolean;
+        readonly candidate: RunCharacterCandidate;
+      },
+    ) =>
       changeRunParticipantCharacter({
         runIds: input.runIds,
         participantId: input.participantId,
         characterId: input.candidate.characterId,
       }),
     onMutate: async (input) => {
+      clearOtherErrors("changeCharacter"); // 3차 M1
       setCharacterNotice(null);
       setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
-      setLeft(null);
+      retireLeft(); // 빠지기의 성공을 말없이 지우지 않는다(`retireLeft`)
       const targets = new Set<string>(input.runIds);
       const snapshots = await Promise.all(
         input.weekKeys.map(async (weekKey) => {
@@ -1222,18 +1576,28 @@ export function RunDetailDialog({
       return { snapshots };
     },
     onError: (error, input, context) => {
+      // 낙관 값은 창이 닫혔어도 되돌린다 — 시간표 캐시는 창의 것이 아니다.
       for (const snapshot of context?.snapshots ?? []) {
         if (snapshot.previous !== undefined) {
           queryClient.setQueryData(snapshot.queryKey, snapshot.previous);
         }
       }
-      /* ⚠️ **서버 문구를 그대로** 올린다. 409 는 왜 막혔는지와 무엇을 하면 되는지를 함께 말한다. */
-      setCharacterNotice({
-        blockKey: input.blockKey,
-        tone: "error",
-        title: "캐릭터를 바꾸지 못했습니다",
-        detail: error.message,
-      });
+      /*
+        ⚠️ **서버 문구를 그대로** 올린다. 409 는 왜 막혔는지와 무엇을 하면 되는지를 함께 말한다.
+        ★ 안내는 그 블록의 본 화면이 서 있을 때만 창 안에 남긴다(`isBlockShown` — R3). 아니면 토스트로 말하고 비운다(R4).
+      */
+      if (isBlockShown(input.blockKey)) {
+        setCharacterNotice({
+          blockKey: input.blockKey,
+          tone: "error",
+          title: ACTION_FAILURE_TITLE.changeCharacter,
+          // 서버 문장은 그대로, 응답이 없었으면 우리 문장(`failureSentence` — 4차 N5. "Failed to fetch" 를 올리지 않는다).
+          detail: failureSentence(error),
+        });
+        return;
+      }
+      toaster.notify(actionFailureToast("changeCharacter", error, false));
+      changeCharacter.reset();
     },
     onSuccess: (result, input) => {
       /*
@@ -1241,13 +1605,20 @@ export function RunDetailDialog({
           것은 눈에 안 보이는 부수 효과 하나뿐이다: 수익 기록의 연결이 끊겼다는 것.
       */
       if (result.releasedClearCount === 0) return;
-      setCharacterNotice({
-        blockKey: input.blockKey,
-        tone: "warn",
-        title: `먼저 기록된 클리어 ${String(result.releasedClearCount)}건을 이 일정에서 떼어 냈습니다`,
-        detail:
-          "클리어는 원래 캐릭터의 기록으로 남습니다. 직접 고친 인원이 아니면 계획에 적은 인원으로 돌아가고 금액도 다시 계산됐습니다. 기간별 수익에서 확인할 수 있습니다.",
-      });
+      const title = `먼저 기록된 클리어 ${String(result.releasedClearCount)}건을 이 일정에서 떼어 냈습니다`;
+      const detail =
+        "클리어는 원래 캐릭터의 기록으로 남습니다. 직접 고친 인원이 아니면 계획에 적은 인원으로 돌아가고 금액도 다시 계산됐습니다. 기간별 수익에서 확인할 수 있습니다.";
+      // 그 블록의 본 화면이 서 있을 때만 창 안에 남긴다(R3). 아니면 같은 말을 주황 토스트로(R4 — 성공이지만 주의할 부수 효과다).
+      if (isBlockShown(input.blockKey)) {
+        setCharacterNotice({
+          blockKey: input.blockKey,
+          tone: "warn",
+          title,
+          detail,
+        });
+        return;
+      }
+      toaster.notify({ tone: "warning", title, description: detail });
     },
     onSettled: (_data, _error, input) => {
       invalidateRunChange(input.partyId, input.weekKeys);
@@ -1284,32 +1655,71 @@ export function RunDetailDialog({
    */
   const changeDuration = useMutation({
     onMutate: () => {
+      clearOtherErrors("changeDuration"); // 3차 M1
       setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
-      setLeft(null);
+      retireLeft(); // 빠지기의 성공을 말없이 지우지 않는다(`retireLeft`)
     },
-    mutationFn: (input: {
-      readonly runId: RunId;
-      readonly durationMinutes: number;
-      readonly bossName: string;
-    }) =>
+    /*
+      ★ 누른 순간의 블록과 닫힘 세대를 싣는다(`DialogActionContext` — R1). 예전에는 런 id 만 실어서, 응답 전에 닫고 다른
+        블록을 열면 A 의 안내("A 를 40분으로 바꿨습니다") · 409 가 **B 의 창에** 섰다.
+    */
+    mutationFn: (
+      input: DialogActionContext & {
+        readonly runId: RunId;
+        readonly durationMinutes: number;
+        readonly bossName: string;
+      },
+    ) =>
       updatePartyRun({
         runId: input.runId,
         durationMinutes: input.durationMinutes,
       }),
+    /*
+      ★ 안내는 그 블록의 본 화면이 서 있을 때만 창 안에 남긴다(`isBlockShown` — R3). 아니면 **같은 문장을 토스트로** 말한다
+        (R4). 색은 창 안의 같은 안내와 맞춘다(2차 K5) — 창 안은 늘 주황("부수 효과")이므로 서버가 뒤 일정을 다뤘으면
+        (`durationShift`) 주황, 없으면 초록. 첫 줄이 제목, 나머지가 설명이다.
+    */
     onSuccess: (result, input) => {
-      const weekKeys = new Set<WeekKey>([
-        result.weekKey,
-        result.previousWeekKey,
-        ...(result.durationShift?.weekKeys ?? []),
-      ]);
-      invalidateRunChange(result.partyId, [...weekKeys]);
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.db.party.bosses(result.partyId),
-      });
-      setDurationNotice({
+      const notice: DurationNotice = {
+        blockKey: input.blockKey,
         bossName: input.bossName,
         minutes: input.durationMinutes,
         shift: result.durationShift,
+      };
+      if (isBlockShown(input.blockKey)) {
+        setDurationNotice(notice);
+        return;
+      }
+      const [title = "", ...rest] = durationShiftLines(notice);
+      toaster.notify({
+        tone: result.durationShift !== null ? "warning" : "success",
+        title,
+        description: rest.join(" "),
+      });
+    },
+    // 그 블록의 본 화면이 서 있으면 아래 `ErrorState` 가 서버 문구 그대로 말한다(R5). 아니면 토스트로 말하고 비운다(R4).
+    onError: (error, input) => {
+      if (isBlockShown(input.blockKey)) return;
+      toaster.notify(actionFailureToast("changeDuration", error, false));
+      changeDuration.reset();
+    },
+    /*
+      ★ 무효화는 성공 · 실패 모두 여기서 한다(R2). 누른 순간의 블록 주차 + 응답이 말한 주차(밀린 런이 목요일 경계를 넘으면
+        다른 주차다 — 머리말 ⚠️). `party.bosses` 도 함께(머리말 ③ — 일정 잡기 창이 그 키로 소요 시간을 읽는다).
+    */
+    onSettled: (result, _error, input) => {
+      invalidateRunChange(input.partyId, [
+        ...input.weekKeys,
+        ...(result === undefined
+          ? []
+          : [
+              result.weekKey,
+              result.previousWeekKey,
+              ...(result.durationShift?.weekKeys ?? []),
+            ]),
+      ]);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.bosses(input.partyId),
       });
     },
   });
@@ -1325,19 +1735,17 @@ export function RunDetailDialog({
    */
   const moveRuns = useMutation({
     onMutate: () => {
+      clearOtherErrors("moveRuns"); // 3차 M1
       setFixRefusal(null); // `removeRuns` 의 onMutate ★(8차 J2 포함)
-      setLeft(null);
+      retireLeft(); // 빠지기의 성공을 말없이 지우지 않는다(`retireLeft`)
     },
-    // 누른 순간의 블록(키 · 파티 · 주차)과 닫힘 세대를 싣는다(`removeRuns` 의 mutationFn ★ — 8차 J1).
-    mutationFn: async (input: {
-      readonly moves: readonly { readonly runId: RunId; readonly at: Date }[];
-      readonly blockKey: string;
-      readonly partyId: string;
-      readonly blockWeekKeys: readonly WeekKey[];
-      readonly closeGeneration: number;
-    }) => {
+    // 누른 순간의 블록과 닫힘 세대를 싣는다(`DialogActionContext` — R1).
+    mutationFn: async (
+      input: DialogActionContext & {
+        readonly moves: readonly { readonly runId: RunId; readonly at: Date }[];
+      },
+    ) => {
       const weekKeys = new Set<WeekKey>();
-      let partyId: string | null = null;
       for (const move of input.moves) {
         const result = await updatePartyRun({
           runId: move.runId,
@@ -1345,22 +1753,21 @@ export function RunDetailDialog({
         });
         weekKeys.add(result.weekKey);
         weekKeys.add(result.previousWeekKey);
-        partyId = result.partyId;
       }
-      return { partyId, weekKeys: [...weekKeys] };
+      return { weekKeys: [...weekKeys] };
     },
-    onSuccess: (result, input) => {
-      if (result.partyId !== null) {
-        invalidateRunChange(result.partyId, result.weekKeys);
-      }
-      setMoveForm(null);
+    onSuccess: (_result, input) => {
       /*
         ⚠️ **창을 닫고 결과를 말한다.** 격자에서 블록이 움직이는 것이 곧 증거지만, 옮긴
            곳이 화면 밖(접힌 `늦은 시간` 줄)일 수 있어 아무 일도 안 일어난 것처럼 보인다.
            조용한 성공은 조용한 실패와 화면에서 구별되지 않는다(등록 창의 같은 교훈).
-        ★ 사용자가 그 사이 닫았으면 닫지 않는다 — 다른 블록을 열었으면 그 창이 닫힌다(8차 J1). 결과는 아래 토스트가 말한다.
+        ★ 창(폼 · 닫기)은 사용자가 그 사이 닫지 않았을 때만 건드린다(`ownsDialog` — 8차 J1 · R3). 다른 블록을 열었으면
+          그 창이 닫힌다. 결과는 아래 토스트가 늘 말한다.
       */
-      if (ownsDialog(input.closeGeneration, input.blockKey)) closeDialog();
+      if (ownsDialog(input.closeGeneration, input.blockKey)) {
+        setMoveForm(null);
+        closeDialog();
+      }
       const first = input.moves[0];
       toaster.notify({
         tone: "success",
@@ -1371,9 +1778,27 @@ export function RunDetailDialog({
             : `${formatKstFull(first.at)} 시작 · 파티 전원의 일정이 함께 바뀝니다.`,
       });
     },
-    onError: (_error, input) => {
-      // 앞의 몇 건은 이미 옮겨졌을 수 있다. 화면을 서버 진실로 수렴시킨다(누른 순간의 블록 — 지금 열린 블록이 아니다).
-      invalidateRunChange(input.partyId, input.blockWeekKeys);
+    /*
+      ★ 실패는 그 블록의 본 화면이 서 있으면 창의 `ErrorState` 가 말한다 — 옮기기 폼이 열려 있으면 그 안 옮기기 버튼 위,
+        접혀 있으면 조치 줄 위(R5 — 그 블록일 때만 그린다 · 4차 N1). 아니면(그 사이
+        닫음 · 화면을 떠남) 창 안에 설 자리가 없으므로 토스트로 말하고 비운다(R4 — 다음에 연 블록에 서지 않게).
+    */
+    onError: (error, input) => {
+      if (isBlockShown(input.blockKey)) return;
+      toaster.notify(actionFailureToast("moveRuns", error, false));
+      moveRuns.reset();
+    },
+    /*
+      ★ 무효화는 성공 · 실패 모두 여기서 한다(R2). 런마다 PATCH 가 나가므로 실패해도 앞의 몇 건은 이미 옮겨졌을 수 있다 —
+        누른 순간의 블록 주차 + **옮겨 갈 주차**(입력에서 센다 — 실패하면 응답이 없다) + 응답이 말한 주차. 화면을 서버
+        진실로 수렴시킨다(성공한 척도, 실패한 척도 하지 않는다).
+    */
+    onSettled: (result, _error, input) => {
+      invalidateRunChange(input.partyId, [
+        ...input.weekKeys,
+        ...input.moves.map((move) => getWeekKey(move.at)),
+        ...(result?.weekKeys ?? []),
+      ]);
     },
   });
 
@@ -1381,30 +1806,59 @@ export function RunDetailDialog({
     ── 블록이 바뀌면(닫힘 포함) **오류로 끝난 요청**도 지난 일이다(5라운드 F2) ──────────────────────
     위 렌더 중 조정과 **같은 판정**(`blockKey` 가 바뀜)이지만 effect 다. mutation 은 이 컴포넌트의 상태가 아니라
     TanStack 의 외부 저장소라 렌더 중에 `reset()` 하면 그리는 도중에 저장소를 바꾸게 된다. 한 프레임 늦지만 그
-    프레임은 닫힌 창이거나, 닫힘에서 이미 지운 뒤 새로 연 블록이다.
-    ★ 이것 없이 두면: 참가 상태 · 소요 시간 실패의 빨간 오류는 패널에 갇혀 있지 않아 **같은 블록을 다시 열면 그대로
-      서 있다** — "매주 고정" 확인의 낡은 오류(교차 검증 F2)와 같은 꼴이다. 패널 안의 오류(해제 · 삭제 · 옮기기 ·
-      고정)는 패널을 **열 때**도 비운다(각 토글).
-    ★ **오류로 끝난 것만** 비운다. 진행 중인 요청을 비우면 그 호출에 붙인 콜백("빠진 뒤의 결과 화면" 의 다시 참가하기
-      `onSuccess`)이 끊기고, 성공한 것은 그릴 오류가 없다.
-    ★ `shownBlockKeyRef` 도 여기서 갱신한다 — 커밋된 화면이 어느 블록인지(`fix.onError` 가 묻는다).
+    프레임은 닫힌 창이거나 새로 연 블록이고, 새로 연 블록에는 렌더 가드(R5 — 오류는 `variables.blockKey` 가 지금
+    블록일 때만 그린다)가 지난 오류를 그리지 않는다.
+    ★ 이것 없이 두면: 조치 실패의 빨간 오류(조치 줄 위 공통 자리 · 소요 시간)는 패널에 갇혀 있지 않아 **같은 블록을 다시
+      열면 그대로 서 있다** — "매주 고정" 확인의 낡은 오류(교차 검증 F2)와 같은 꼴이다. 패널 토글(해제 · 삭제 ·
+      옮기기 · 고정)은 패널을 **열 때**도 자기 실패를 비운다.
+    ★ **오류로 끝난 것만** 비운다. 진행 중인 요청을 비우면 관찰자가 떨어져 `isPending` 이 풀린다 — 같은 조치를 겹쳐
+      보낼 수 있게 된다(조치 버튼은 진행 중에 막혀 있다). 그 요청의 결과는 훅 수준 콜백이 닫힘 세대를 보고 말한다(R4).
+      성공한 것은 그릴 오류가 없다.
+    ★ ═══ **블록이 스스로 사라진 경우는 비우기 전에 토스트로 말한다**(2차 K1) ═══
+      실패를 창 안에 그렸는데(R5) 이어진 무효화(R2)의 재조회로 그 블록이 사라지면 — 보스 3개 삭제가 404 로 실패했는데
+      앞의 것은 이미 지워져 키가 바뀐 경우, 빠지기가 중간에 실패한 경우 — 창은 그릴 것이 없어 닫히고(`return null`)
+      오류도 여기서 비워진다. 말없이 비우면 사용자는 창이 닫힌 것을 보고 **됐다고 믿는다.** 그래서 **직전 블록**(갱신
+      전에 잡는다)에서 낸 요청이 오류로 남아 있으면 그 조치의 실패 문구(`actionFailureToast` — 창 밖 R4 토스트와 같은
+      표)에 "창을 닫았다" 를 덧붙여 말한다. 이 시점에는 모달이 이미 내려가 토스트가 보인다.
+      · 사용자가 닫은 경우와 어떻게 가르는가: 닫는 길(`endDialog`)이 오류를 **먼저 조용히 비운다**(창 안에서 이미 봤다).
+        그래서 여기 남아 있는 오류는 스스로 사라진 블록의 것뿐이다. 닫힘 세대로 가르지 않는다 — A 를 닫았다 **다시 연**
+        창에 그린 지난 요청의 실패(2차 K2)는 세대가 달라도 사용자가 닫은 것이 아니다.
+      · "매주 고정" 의 거절이 "사라진 블록" 화면(`fixRefusal`)으로 서 있으면 그 화면이 말하므로 토스트를 건너뛴다(이중 방지).
+      · 새 조치를 시작하거나 접는 버튼을 누르면 지난 실패는 이미 비워져 있다(3차 M1 — `clearOtherErrors`). 그래서 여기
+        남아 있는 것은 **마지막 조치의, 아직 접지 않은 실패**뿐이고, 블록이 사라진 것도 그 조치 때문이다.
+    ★ `shownBlockKeyRef` 도 여기서 갱신한다 — 커밋된 화면이 어느 블록인지(`ownsDialog` · `isBlockShown` 이 묻는다).
   */
   useEffect(() => {
-    if (shownBlockKeyRef.current === blockKey) return;
+    const previousKey = shownBlockKeyRef.current;
+    if (previousKey === blockKey) return;
     shownBlockKeyRef.current = blockKey;
-    for (const mutation of [
-      removeRuns,
-      unfix,
-      fix,
-      setSignupStatus,
-      changeCharacter,
-      changeDuration,
-      moveRuns,
-    ]) {
-      if (mutation.isError) mutation.reset();
+    const settled: readonly (readonly [DialogAction, SettledMutation])[] = [
+      ["removeRuns", removeRuns],
+      ["unfix", unfix],
+      ["fix", fix],
+      [
+        signupAction(setSignupStatus.variables?.status ?? "declined"),
+        setSignupStatus,
+      ],
+      ["changeCharacter", changeCharacter],
+      ["changeDuration", changeDuration],
+      ["moveRuns", moveRuns],
+    ];
+    for (const [action, mutation] of settled) {
+      if (!mutation.isError) continue;
+      const error = mutation.error;
+      const vanished =
+        error !== null &&
+        previousKey !== null &&
+        mutation.variables?.blockKey === previousKey &&
+        !(action === "fix" && fixRefusal !== null);
+      if (vanished) toaster.notify(actionFailureToast(action, error, true));
+      mutation.reset();
     }
   }, [
     blockKey,
+    fixRefusal,
+    toaster,
     removeRuns,
     unfix,
     fix,
@@ -1470,54 +1924,36 @@ export function RunDetailDialog({
             <strong className="font-semibold">여기서 되돌려야 합니다.</strong>{" "}
             다시 가려면 아래 버튼을 눌러 주세요.
           </p>
-          {setSignupStatus.error === null ? null : (
-            <ErrorState
-              title="참가 상태를 바꾸지 못했습니다"
-              detail={setSignupStatus.error.message}
-              className="py-4"
-            />
+          {/* 이 결과 화면의 블록에 대한 실패만 그린다(R5) — 다른 블록에서 빠지다 실패한 것이 여기 서면 안 된다. */}
+          {setSignupStatus.error === null ||
+          setSignupStatus.variables?.blockKey !== left.blockKey ? null : (
+            <ActionFailure action="rejoin" error={setSignupStatus.error} />
           )}
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
               disabled={setSignupStatus.isPending}
-              onClick={() => {
-                // 누른 순간의 닫힘 세대(8차 J3) — 되돌리는 중에 이 화면을 닫았으면 결과를 토스트로 말한다.
-                const generation = closeGenerationRef.current;
-                setSignupStatus.mutate(
-                  {
-                    entries: left.entries,
-                    status: "going",
-                  },
-                  {
-                    onSuccess: () => {
-                      invalidateRunChange(left.partyId, left.weekKeys);
-                      if (closeGenerationRef.current !== generation) {
-                        toaster.notify({
-                          tone: "success",
-                          title: "다시 참가했습니다",
-                          description: "이 일정이 내 시간표에 다시 나옵니다.",
-                        });
-                        return;
-                      }
-                      // 되돌렸다 — "빠졌습니다" 토스트를 띄우면 거짓이다(`endDialog` 가 `left` 를 지운다).
-                      endDialog();
-                    },
-                    onError: (error) => {
-                      // 화면이 서 있으면 아래 `ErrorState` 가 말한다. 닫혔으면 설 자리가 없다(8차 J3).
-                      if (closeGenerationRef.current === generation) return;
-                      toaster.notify({
-                        tone: "error",
-                        title: "다시 참가하지 못했습니다",
-                        description: failureSentence(error),
-                      });
-                    },
-                  },
-                );
-              }}
+              onClick={() =>
+                /*
+                  ★ 누른 순간의 닫힘 세대와 빠질 때 잡아 둔 블록을 싣는다(R1). 결과는 훅 수준 콜백이 다룬다 — 되돌리는 중에
+                    이 화면을 닫았으면 성공도 실패도 토스트로 말하고, 실패는 비운다(8차 J3 · R4).
+                */
+                setSignupStatus.mutate({
+                  blockKey: left.blockKey,
+                  closeGeneration: closeGenerationRef.current,
+                  partyId: left.partyId,
+                  weekKeys: left.weekKeys,
+                  entries: left.entries,
+                  status: "going",
+                  leftScreen: null,
+                })
+              }
             >
               <Undo2 aria-hidden size={16} />
-              {setSignupStatus.isPending ? "되돌리는 중…" : "다시 참가하기"}
+              {setSignupStatus.isPending &&
+              setSignupStatus.variables?.blockKey === left.blockKey
+                ? "되돌리는 중…"
+                : "다시 참가하기"}
             </Button>
             <Button
               variant="ghost"
@@ -1561,6 +1997,28 @@ export function RunDetailDialog({
     changeCharacter.isPending ||
     unfix.isPending ||
     fix.isPending;
+  /*
+    ★ 진행 **문구**("바꾸는 중…" · "옮기는 중…" · "지우는 중…" · "푸는 중…" · "고정하는 중…")는 **이 블록에서 낸 요청**일
+      때만 쓴다(2차 K4). mutation 인스턴스는 블록이 바뀌어도 같아서, A 의 빠지기가 도는 동안 B 를 열면 B 의 버튼이 "바꾸는
+      중…" 이라고 말했다. 막는 것(`isBusy` · 패널의 `busy`)은 그대로다 — 겹친 요청을 만들지 않는 의도한 직렬화다. 막힌
+      까닭이 다른 블록의 요청이면 조치 줄 위에 한 줄로 말한다(`busyElsewhere`).
+  */
+  const pendingHere = (mutation: {
+    readonly isPending: boolean;
+    readonly variables: { readonly blockKey: string } | undefined;
+  }): boolean =>
+    mutation.isPending && mutation.variables?.blockKey === block.key;
+  const busyElsewhere =
+    isBusy &&
+    ![
+      removeRuns,
+      unfix,
+      fix,
+      setSignupStatus,
+      changeCharacter,
+      changeDuration,
+      moveRuns,
+    ].some(pendingHere);
 
   /** 이 블록이 고정팟이면 그 규칙(활성일 때만 — `TimetableRun.fixedSlot` 머리말). */
   const fixedSlot = fixedSlotOf(runs);
@@ -1633,6 +2091,87 @@ export function RunDetailDialog({
         ? runs
         : runs.filter((run) => run.runId === pendingRemoval.runId);
 
+  /*
+    ── 조치 실패는 **누른 자리 가까이** 선다(3차 M2 → 4차 N1) ──────────────────────────────
+    · 그 조치의 패널(삭제 확인 · 옮기기 폼 · 해제 확인 · 매주 고정 확인)이 **열려 있으면** 패널 안, 확인 버튼 바로 위다.
+      폰에서 보스가 여럿인 블록은 패널 끝까지 내려 확인을 누르므로 실패는 그 버튼 곁이어야 보인다(3차에 조치 칸 끝 ·
+      버튼 아래로 옮겼더니 접힌 아래쪽에 붙어 보이지 않았다).
+    · 패널이 **닫혀 있으면** 조치 버튼 줄 바로 위 공통 자리다. A 에서 삭제를 누르고 Esc → A 를 다시 열면 패널은 접혀
+      있는데(닫힘 규칙) 500 이 온다 — 패널 안에만 그리던 2차까지는 그 실패가 설 자리가 없어 조용히 사라졌다. 빠지기는
+      패널이 없어 늘 여기고, 해제는 바로 위 고정팟 칸에서 누르므로 여기가 그 곁이다.
+    · 한 실패는 **두 자리 중 정확히 한 곳**에 선다 — 둘 다 `panelOpen` 하나로 가른다. 그래서 `panelOpen` 은 각 패널의
+      **렌더 조건과 같아야** 한다(다르면 실패가 그려지지 않는 패널로 보내져 사라진다). 두 자리 모두 `canAct` 안이다.
+    · 그리는 조건은 "이 블록에서 낸 요청의 실패" 하나다(R5 — `variables.blockKey`). "매주 고정" 의 실패만 하나 더 —
+      블록이 **아직 고정이 아닐 때만** 그린다(4차 N4). 서버는 커밋했는데 응답만 잃은 5xx 면 재조회 뒤 "고정팟 · 매주 …"
+      줄 옆에 "고정하지 못했습니다" 가 접을 길 없이 남는다. 해제에는 반대 조건을 두지 않는다 — 규칙은 끝났는데 치우기가
+      500 인 경우(2차 K1) 고정 줄이 사라져도 그 실패는 남아야 한다.
+    ★ 수명은 사용자가 이 창에서 **다른 일을 하기 전까지**다(3차 M1 — `clearOtherErrors` · 접는 버튼, 4차 N2 — 패널 열기).
+    ★ 여기 없는 것: 소요 시간(보스 목록 바로 아래 — 입력 칸 곁이다), 캐릭터(창 아래 겹쳐 뜨는 안내 — `CharacterNotice`),
+      "매주 고정" 의 거절(조치 줄의 `FixRefusal` · "사라진 블록" 화면), 다시 참가하기(결과 화면).
+  */
+  const panelOpen = (action: DialogAction): boolean =>
+    action === "removeRuns"
+      ? removalTarget !== null && removalTarget.length > 0
+      : action === "moveRuns"
+        ? moveForm !== null
+        : action === "unfix"
+          ? fixedSlot !== null && confirmingUnfix
+          : action === "fix"
+            ? convertible && confirmingFix
+            : false;
+  const failureSources: readonly (readonly [DialogAction, SettledMutation])[] =
+    [
+      [
+        signupAction(setSignupStatus.variables?.status ?? "declined"),
+        setSignupStatus,
+      ],
+      ["removeRuns", removeRuns],
+      ["moveRuns", moveRuns],
+      ["unfix", unfix],
+      ["fix", fix],
+    ];
+  const drawnFailures = failureSources.flatMap(([action, mutation]) => {
+    const error = mutation.error;
+    if (error === null || mutation.variables?.blockKey !== block.key) return [];
+    if (action === "fix" && (isRefusal(error) || fixedSlot !== null)) return [];
+    return [{ action, error }];
+  });
+  /** 그 조치의 패널이 **열려 있을 때** 패널 안(확인 버튼 위)에 그릴 실패 — 아니면 `null`(공통 자리가 그린다). */
+  const panelFailure = (action: DialogAction): Error | null =>
+    panelOpen(action)
+      ? (drawnFailures.find((failure) => failure.action === action)?.error ??
+        null)
+      : null;
+  /** 패널이 **닫힌** 조치의 실패 — 조치 버튼 줄 바로 위 공통 자리에 그린다. */
+  const commonFailures = drawnFailures.filter(
+    (failure) => !panelOpen(failure.action),
+  );
+
+  /*
+    ── 조치가 막힌 까닭이 화면에 없으면 한 줄로 말한다(2차 K4 → 3차 M2) ──────────────────────
+    · 다른 블록의 요청 → "다른 일정의 요청을 처리하는 중입니다."
+    · 이 블록의 요청인데 진행 문구가 있는 패널(옮기기 폼 · 삭제 확인 · 해제 확인 · 매주 고정 확인)이 접혀 있다 — 창을 닫았다
+      같은 블록을 다시 열면 패널은 접힌다 → "요청을 처리하는 중입니다."
+    ★ 빠지기는 진행 문구가 조치 줄의 버튼에 늘 보인다. 소요 시간 · 캐릭터는 진행 문구가 없지만 넣지 않는다 — 방금 그 칸을
+      고친 사람에게는 칸이 막힌 것이 곧 진행 표시이고, 고칠 때마다 이 줄이 떴다 사라지면 조치 줄이 위아래로 흔들린다(버튼
+      위치 변화 — `CharacterNotice` 머리말). 다시 연 창에서 그 둘이 진행 중이면 이유가 안 보이는 것은 받아들였다.
+  */
+  const progressShown =
+    pendingHere(setSignupStatus) ||
+    pendingHere(changeDuration) ||
+    pendingHere(changeCharacter) ||
+    // 패널이 열렸는가는 실패 자리와 같은 판정이다(`panelOpen` — 4차 N1).
+    (pendingHere(moveRuns) && panelOpen("moveRuns")) ||
+    (pendingHere(removeRuns) && panelOpen("removeRuns")) ||
+    (pendingHere(unfix) && panelOpen("unfix")) ||
+    (pendingHere(fix) && panelOpen("fix"));
+  const busyNotice =
+    !isBusy || progressShown
+      ? null
+      : busyElsewhere
+        ? "다른 일정의 요청을 처리하는 중입니다. 끝나면 이 일정의 조치를 쓸 수 있습니다."
+        : "요청을 처리하는 중입니다. 끝나면 조치를 쓸 수 있습니다.";
+
   /**
    * 이 묶음의 이름. 블록의 런들은 **같은 묶음**이므로(`sameBundle` 로 끊었다) 아무
    * 줄에서 집어도 같다 — 첫 줄에서 읽는다.
@@ -1642,54 +2181,23 @@ export function RunDetailDialog({
   const leaveRuns = (targetRuns: readonly TimetableRunAt[]) => {
     const entries = signupEntriesOf(targetRuns, myCharacterId);
     if (entries.length === 0) return;
-    // 누른 순간의 닫힘 세대 — 답이 왔을 때 사용자가 그 사이 닫았는지 가른다(7차 H2 · `ownsDialog`).
-    const generation = closeGenerationRef.current;
-    setSignupStatus.mutate(
-      { entries, status: "declined" },
-      {
-        onSuccess: () => {
-          invalidateRunChange(block.partyId, weekKeysOf(block.runs));
-          /*
-            묶음 전체에서 빠졌으면 블록이 격자에서 사라진다 → 결과 화면으로 넘어가
-            `되돌리기` 를 띄운다. 보스 하나만 빠졌으면 나머지가 남아 창이 그대로 선다.
-          */
-          if (entries.length >= runs.length) {
-            /*
-              ★ 결과 화면은 **사용자가 그 사이 닫지 않았을 때만** 세운다(`ownsDialog` — 7차 H2). 판정의 축은 "창이 지금 이
-                블록을 보고 있는가" 가 아니라 "사용자가 닫았는가" 다:
-                · 닫지 않음 + 창이 이 블록 → `left` 가 서고, 이어진 재조회가 블록을 지우면 결과 화면이 선다(되돌리기 흐름).
-                · 닫지 않음 + 블록이 **스스로** 사라짐(빠지는 도중 `usePostRunSync` 의 `runs.root()` 무효화가 먼저 읽음) →
-                  `left` 가 서서 곧바로 결과 화면이다. 6차의 판정(창이 이 블록인가)은 여기서 토스트로 흘려 되돌릴 길을 없앴다.
-                · 사용자가 닫음(세대가 다름) → 여기서 `left` 를 세우면 닫은 창이 "빠졌습니다" 로 다시 뜬다 → 토스트(6차 G3).
-                · 다른 블록이 열려 있음 → 그 블록을 덮지 않는다 → 토스트(모달이라 실제로는 닫음을 거친다 — `ownsDialog`).
-            */
-            if (!ownsDialog(generation, block.key)) {
-              toaster.notify(LEFT_BLOCK_TOAST);
-              return;
-            }
-            setLeft({
+    /*
+      ★ 결과는 `setSignupStatus` 의 **훅 수준** 콜백이 다룬다(R2) — 여기서는 누른 순간의 블록 · 닫힘 세대(R1)와, 묶음 전체에서
+        빠질 때 결과 화면에 세울 제목만 싣는다. 묶음 전체면 블록이 격자에서 사라져 결과 화면(`되돌리기`)으로 넘어가고, 보스
+        하나만 빠졌으면 나머지가 남아 창이 그대로 선다.
+    */
+    setSignupStatus.mutate({
+      ...actionContextOf(block),
+      entries,
+      status: "declined",
+      leftScreen:
+        entries.length >= runs.length
+          ? {
               partyName: block.partyName,
               rangeText: formatRunGroupRange(runs, null),
-              entries,
-              weekKeys: weekKeysOf(block.runs),
-              partyId: block.partyId,
-            });
-            return;
-          }
-          /*
-            보스 하나만 빠진 경우. 블록은 남지만 **그 보스만 조용히 사라지므로**
-            무엇이 일어났는지 말해 준다 — 되돌리기는 파티 관리의 내 캐릭터 설정이
-            아니라 이 일정 자체를 다시 잡는 길뿐이라, 최소한 사실은 남겨야 한다.
-          */
-          toaster.notify({
-            tone: "success",
-            title: "이 보스에서 빠졌습니다",
-            description:
-              "나만 빠집니다. 일정 자체는 남아 있고, 내 시간표에서만 사라집니다.",
-          });
-        },
-      },
-    );
+            }
+          : null,
+    });
   };
 
   return (
@@ -1886,6 +2394,7 @@ export function RunDetailDialog({
                             onChange={(minutes) => {
                               if (minutes === null) return;
                               changeDuration.mutate({
+                                ...actionContextOf(block),
                                 runId: run.runId,
                                 durationMinutes: minutes,
                                 bossName: run.bossKoreanName,
@@ -1960,9 +2469,16 @@ export function RunDetailDialog({
                           className="text-error hover:text-error"
                           disabled={isBusy}
                           onClick={() => {
+                            // 패널을 여는 것도 다른 일을 시작한 것이다 — 다른 조치의 지난 실패를 비운다(4차 N2).
+                            if (
+                              pendingRemoval?.kind !== "run" ||
+                              pendingRemoval.runId !== run.runId
+                            ) {
+                              clearOtherErrors("removeRuns");
+                            }
                             // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
                             setConfirmingFix(false);
-                            // 다른 보스의 삭제 확인에 지난 실패를 싣지 않는다(5라운드 F2).
+                            // 다른 보스의 삭제 확인에 지난 실패를 싣지 않는다(5라운드 F2). 접을 때도 그 실패는 지난 일이다.
                             removeRuns.reset();
                             setPendingRemoval(
                               pendingRemoval !== null &&
@@ -2002,7 +2518,9 @@ export function RunDetailDialog({
             주황이다 (§4 — 빨강은 실패·취소 전용). 요청은 성공했고, 사용자가 **알아야 할
             부수 효과**를 말하는 자리다. 문장은 잉크가 맡는다(주황 본문은 AA 미달).
           */}
-          {durationNotice === null ? null : (
+          {/* 이 블록을 고친 안내만 그린다(R5) — 다른 블록의 안내는 방금 안 고친 일정을 고쳤다고 말한다. */}
+          {durationNotice === null ||
+          durationNotice.blockKey !== block.key ? null : (
             <div className="flex flex-col gap-1 rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2">
               {durationShiftLines(durationNotice).map((line) => (
                 <p key={line} className="text-body-sm text-ink">
@@ -2013,23 +2531,28 @@ export function RunDetailDialog({
                 variant="ghost"
                 size="sm"
                 className="self-start"
-                onClick={() => setDurationNotice(null)}
+                onClick={() => {
+                  setDurationNotice(null);
+                  if (changeDuration.isError) changeDuration.reset(); // 접는 버튼(3차 M1)
+                }}
               >
                 알겠습니다
               </Button>
             </div>
           )}
 
-          {changeDuration.error === null ? null : (
+          {changeDuration.error === null ||
+          changeDuration.variables?.blockKey !== block.key ? null : (
             /*
               ⚠️ **서버 문구를 그대로** 올린다. 409 는 "뒤에 다른 파티의 런이 있어 밀 수
                  없다"이고 어느 런과 부딪히는지가 그 문구에 적혀 있다 — 뭉개면 사용자가
                  할 수 있는 일이 없어진다.
+              ★ 이 블록에서 낸 요청의 실패만 그린다(R5 — 렌더 가드). 다른 블록의 409 가 여기 서면 엉뚱한 일정을 탓한다.
+              ★ 문장은 `description`(14px)이다 — `detail`(12px mono)은 문장 자리가 아니다(§4 · 4차 N5).
             */
-            <ErrorState
-              title="소요 시간을 바꾸지 못했습니다"
-              detail={changeDuration.error.message}
-              className="py-4"
+            <ActionFailure
+              action="changeDuration"
+              error={changeDuration.error}
             />
           )}
 
@@ -2075,7 +2598,9 @@ export function RunDetailDialog({
                       size="sm"
                       disabled={isBusy}
                       onClick={() => {
-                        // 다시 열 때 지난 시도의 오류를 보여 주지 않는다("매주 고정" 토글과 같다 — 5라운드 F2).
+                        // 패널을 여는 것도 다른 일을 시작한 것이다 — 다른 조치의 지난 실패를 비운다(4차 N2).
+                        if (!confirmingUnfix) clearOtherErrors("unfix");
+                        // 열 때도 접을 때도 자기 실패는 지난 일이다(5라운드 F2 · 3차 M1). 진행 중이면 버튼이 막혀 있다.
                         unfix.reset();
                         setConfirmingUnfix(!confirmingUnfix);
                       }}
@@ -2088,15 +2613,18 @@ export function RunDetailDialog({
                 {canAct && confirmingUnfix ? (
                   <UnfixConfirm
                     label={describeFixedSlot(fixedSlot)}
-                    isPending={unfix.isPending}
-                    errorMessage={unfix.error?.message ?? null}
-                    onCancel={() => setConfirmingUnfix(false)}
+                    isPending={pendingHere(unfix)}
+                    busy={unfix.isPending}
+                    // 열려 있는 동안의 실패는 여기(확인 버튼 위), 접히면 조치 줄 위다(4차 N1). 패널을 접으면 그 실패도 지난 일이다.
+                    error={panelFailure("unfix")}
+                    onCancel={() => {
+                      setConfirmingUnfix(false);
+                      unfix.reset();
+                    }}
                     onConfirm={() =>
                       unfix.mutate({
+                        ...actionContextOf(block),
                         slotId: fixedSlot.id,
-                        blockKey: block.key,
-                        blockWeekKeys: weekKeysOf(block.runs),
-                        closeGeneration: closeGenerationRef.current,
                       })
                     }
                   />
@@ -2109,15 +2637,27 @@ export function RunDetailDialog({
           {canAct ? (
             <Field label="조치">
               <div className="flex flex-col gap-2">
+                {/* 조치가 막힌 까닭이 화면에 보이지 않으면 한 줄로 말한다(2차 K4 · 3차 M2 — `busyNotice` 머리말). */}
+                {busyNotice === null ? null : (
+                  <p role="status" className="text-body-sm text-ink-muted">
+                    {busyNotice}
+                  </p>
+                )}
+                {/* 패널이 닫힌 조치의 실패 — 조치 버튼 줄 바로 위 공통 자리(4차 N1 · `panelOpen` 머리말). */}
+                {commonFailures.map(({ action, error }) => (
+                  <ActionFailure key={action} action={action} error={error} />
+                ))}
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={isBusy}
                     onClick={() => {
+                      // 패널을 여는 것도 다른 일을 시작한 것이다 — 다른 조치의 지난 실패를 비운다(4차 N2).
+                      if (moveForm === null) clearOtherErrors("moveRuns");
                       // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
                       setConfirmingFix(false);
-                      // 다시 열 때 지난 시도의 오류를 보여 주지 않는다(5라운드 F2). 진행 중이면 버튼이 막혀 있다.
+                      // 열 때도 접을 때도 자기 실패는 지난 일이다(5라운드 F2 · 3차 M1). 진행 중이면 버튼이 막혀 있다.
                       moveRuns.reset();
                       setMoveForm(
                         moveForm === null
@@ -2159,13 +2699,16 @@ export function RunDetailDialog({
                       size="sm"
                       disabled={isBusy || bundleFixedSlot !== null}
                       onClick={() => {
+                        // 패널을 여는 것도 다른 일을 시작한 것이다 — 다른 조치의 지난 실패를 비운다(4차 N2).
+                        if (!confirmingFix) clearOtherErrors("fix");
                         setMoveForm(null);
                         setPendingRemoval(null);
                         setFixNotice(null);
                         // 새로 묻는다 — 지난 거절 문장은 새 미리보기가 다시 말한다(5라운드 F3).
                         setFixRefusal(null);
-                        // 다시 열 때 지난 시도(다른 블록일 수도 있다)의 오류를 보여 주지 않는다.
-                        if (!confirmingFix) fix.reset();
+                        // 열 때는 지난 시도(다른 블록일 수도 있다)의 오류를 보여 주지 않고, 접을 때는 그 실패도 지난 일이다
+                        // (3차 M1 — 접는 버튼. 접으면 실패가 조치 줄 위로 옮겨 가 남는다 — 4차 N1). 진행 중이면 버튼이 막혀 있다.
+                        fix.reset();
                         setConfirmingFix(!confirmingFix);
                       }}
                     >
@@ -2182,7 +2725,7 @@ export function RunDetailDialog({
                     onClick={() => leaveRuns(runs)}
                   >
                     <UserMinus aria-hidden size={16} />
-                    {setSignupStatus.isPending
+                    {pendingHere(setSignupStatus)
                       ? "바꾸는 중…"
                       : "이 일정에서 빠지기"}
                   </Button>
@@ -2193,9 +2736,13 @@ export function RunDetailDialog({
                     className="text-error hover:text-error"
                     disabled={isBusy}
                     onClick={() => {
+                      // 패널을 여는 것도 다른 일을 시작한 것이다 — 다른 조치의 지난 실패를 비운다(4차 N2).
+                      if (pendingRemoval?.kind !== "block") {
+                        clearOtherErrors("removeRuns");
+                      }
                       // 확인 패널은 한 번에 하나다 — "매주 고정" 확인을 접는다.
                       setConfirmingFix(false);
-                      // 다시 열 때 지난 시도의 오류를 보여 주지 않는다(5라운드 F2).
+                      // 열 때도 접을 때도 자기 실패는 지난 일이다(5라운드 F2 · 3차 M1).
                       removeRuns.reset();
                       setPendingRemoval(
                         pendingRemoval !== null && pendingRemoval.kind === "block"
@@ -2240,14 +2787,6 @@ export function RunDetailDialog({
                   </HelperText>
                 )}
 
-                {setSignupStatus.error === null ? null : (
-                  <ErrorState
-                    title="참가 상태를 바꾸지 못했습니다"
-                    detail={setSignupStatus.error.message}
-                    className="py-4"
-                  />
-                )}
-
                 {/*
                   ── 매주 고정 확인 ───────────────────────────────────────
                   ★ 보내는 것은 이 블록의 런 id(시드)뿐이고, 보스 수 · 시각은 패널이 서버 미리보기에서
@@ -2258,14 +2797,16 @@ export function RunDetailDialog({
                   <FixConfirm
                     key={block.key}
                     seedRunIds={runs.map((run) => run.runId)}
-                    isPending={fix.isPending}
+                    isPending={pendingHere(fix)}
+                    busy={fix.isPending}
                     // 거절(4xx)은 아래 조치 줄의 `FixRefusal` 이 말한다(`fix.onError`) — 패널에는 실패만 싣는다.
-                    error={
-                      fix.error !== null && !isRefusal(fix.error)
-                        ? fix.error
-                        : null
-                    }
-                    onCancel={() => setConfirmingFix(false)}
+                    // 이 블록에서 낸 요청의 실패 · 아직 고정이 아닌 블록만(R5 · 4차 N4 — `panelOpen` 머리말).
+                    error={panelFailure("fix")}
+                    onCancel={() => {
+                      setConfirmingFix(false);
+                      // 패널을 접으면 그 저장 실패도 지난 일이다(3차 M1 — 접는 버튼).
+                      if (fix.isError) fix.reset();
+                    }}
                     onRefused={(sentence) => {
                       // 패널을 접고 문장을 조치 줄로 올린다 — 다시 읽은 블록에서 버튼이 사라져도 남는다(5라운드 F3).
                       setConfirmingFix(false);
@@ -2279,14 +2820,11 @@ export function RunDetailDialog({
                     }}
                     onConfirm={(preview, expected) =>
                       fix.mutate({
+                        ...actionContextOf(block),
                         preview,
                         expected,
-                        blockKey: block.key,
-                        partyId: block.partyId,
-                        weekKeys: weekKeysOf(runs),
                         partyName: block.partyName,
                         rangeText: formatRunGroupRange(runs, null),
-                        closeGeneration: closeGenerationRef.current,
                       })
                     }
                   />
@@ -2301,7 +2839,11 @@ export function RunDetailDialog({
                 {fixRefusal === null || fixRefusal.blockKey !== block.key ? null : (
                   <FixRefusal
                     sentence={fixRefusal.sentence}
-                    onDismiss={() => setFixRefusal(null)}
+                    onDismiss={() => {
+                      setFixRefusal(null);
+                      // 거절 안내를 접으면 그 거절도 지난 일이다(3차 M1 — 접는 버튼).
+                      if (fix.isError) fix.reset();
+                    }}
                   />
                 )}
 
@@ -2331,7 +2873,10 @@ export function RunDetailDialog({
                       variant="ghost"
                       size="sm"
                       className="self-start"
-                      onClick={() => setFixNotice(null)}
+                      onClick={() => {
+                        setFixNotice(null);
+                        if (fix.isError) fix.reset(); // 접는 버튼(3차 M1)
+                      }}
                     >
                       알겠습니다
                     </Button>
@@ -2420,13 +2965,11 @@ export function RunDetailDialog({
                       </HelperText>
                     )}
 
-                    {moveRuns.error === null ? null : (
-                      <ErrorState
-                        title="시각을 옮기지 못했습니다"
-                        detail={moveRuns.error.message}
-                        className="py-4"
-                      />
-                    )}
+                    {/* 실패는 옮기기 버튼 바로 위다(4차 N1 — `panelOpen` 머리말). */}
+                    <ActionFailure
+                      action="moveRuns"
+                      error={panelFailure("moveRuns")}
+                    />
 
                     <div className="flex flex-wrap gap-2">
                       <Button
@@ -2441,20 +2984,23 @@ export function RunDetailDialog({
                                 run.scheduledAt.getTime() + moveDeltaMs,
                               ),
                             })),
-                            blockKey: block.key,
-                            partyId: block.partyId,
-                            blockWeekKeys: weekKeysOf(block.runs),
-                            closeGeneration: closeGenerationRef.current,
+                            ...actionContextOf(block),
                           });
                         }}
                       >
-                        {moveRuns.isPending ? "옮기는 중…" : "이 시각으로 옮기기"}
+                        {pendingHere(moveRuns)
+                          ? "옮기는 중…"
+                          : "이 시각으로 옮기기"}
                       </Button>
                       <Button
                         variant="ghost"
                         size="sm"
                         disabled={moveRuns.isPending}
-                        onClick={() => setMoveForm(null)}
+                        onClick={() => {
+                          setMoveForm(null);
+                          // 폼을 접으면 그 실패도 지난 일이다(3차 M1 — 접는 버튼).
+                          if (moveRuns.isError) moveRuns.reset();
+                        }}
                       >
                         취소
                       </Button>
@@ -2469,20 +3015,24 @@ export function RunDetailDialog({
                     target={removalTarget}
                     isFixed={fixedSlot !== null}
                     startsAt={block.startsAt}
-                    isPending={removeRuns.isPending}
-                    errorMessage={removeRuns.error?.message ?? null}
-                    onCancel={() => setPendingRemoval(null)}
+                    isPending={pendingHere(removeRuns)}
+                    busy={removeRuns.isPending}
+                    // 열려 있는 동안의 실패는 여기(확인 버튼 위), 접히면 조치 줄 위다(4차 N1).
+                    error={panelFailure("removeRuns")}
+                    onCancel={() => {
+                      setPendingRemoval(null);
+                      // 확인을 접으면 그 실패도 지난 일이다(3차 M1 — 접는 버튼).
+                      if (removeRuns.isError) removeRuns.reset();
+                    }}
                     onConfirm={() =>
                       removeRuns.mutate({
+                        ...actionContextOf(block),
                         runIds: removalTarget.map((run) => run.runId),
-                        blockKey: block.key,
                         blockRunCount: block.runs.length,
-                        closeGeneration: closeGenerationRef.current,
                       })
                     }
                   />
                 )}
-
               </div>
             </Field>
           ) : null}
@@ -2514,7 +3064,10 @@ export function RunDetailDialog({
                 variant="ghost"
                 size="sm"
                 className="self-start"
-                onClick={() => setCharacterNotice(null)}
+                onClick={() => {
+                  setCharacterNotice(null);
+                  if (changeCharacter.isError) changeCharacter.reset(); // 접는 버튼(3차 M1)
+                }}
               >
                 알겠습니다
               </Button>
@@ -2534,13 +3087,11 @@ export function RunDetailDialog({
           if (pickerLine === null) return;
           setPickerParticipantId(null);
           changeCharacter.mutate({
+            ...actionContextOf(block),
             runIds: pickerLine.runIds,
             participantId: pickerLine.person.participantId,
             isMe: pickerLine.person.isMe,
             candidate,
-            partyId: block.partyId,
-            weekKeys: weekKeysOf(runs),
-            blockKey: block.key,
           });
         }}
       />
@@ -2581,7 +3132,8 @@ function RemovalConfirm({
   isFixed,
   startsAt,
   isPending,
-  errorMessage,
+  busy,
+  error,
   onCancel,
   onConfirm,
 }: {
@@ -2589,8 +3141,15 @@ function RemovalConfirm({
   /** 고정팟 블록인가 — 그러면 "이 주만 빠진다" 를 함께 말한다(규칙은 그대로다). */
   readonly isFixed: boolean;
   readonly startsAt: Date;
+  /** 이 블록의 삭제가 진행 중 — 진행 **문구**만 바꾼다(2차 K4). */
   readonly isPending: boolean;
-  readonly errorMessage: string | null;
+  /** 버튼을 막는다(삭제 요청이 진행 중). */
+  readonly busy: boolean;
+  /**
+   * 이 블록의 삭제 실패 — 확인 버튼 바로 위에 그린다(4차 N1). 패널이 **열려 있을 때만** 온다. 접혀 있는 동안 온 실패는
+   * 부모가 조치 줄 위에 그린다(`panelOpen` 머리말).
+   */
+  readonly error: Error | null;
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
 }) {
@@ -2638,17 +3197,13 @@ function RemovalConfirm({
           </li>
         ) : null}
       </ul>
-      {errorMessage === null ? null : (
-        <HelperText tone="error" role="alert">
-          {errorMessage}
-        </HelperText>
-      )}
+      <ActionFailure action="removeRuns" error={error} />
       <div className="flex flex-wrap gap-2">
         <Button
           variant="destructive"
           size="sm"
           onClick={onConfirm}
-          disabled={isPending}
+          disabled={busy}
         >
           {isPending ? "지우는 중…" : "지웁니다"}
         </Button>
@@ -2656,7 +3211,7 @@ function RemovalConfirm({
           variant="ghost"
           size="sm"
           onClick={onCancel}
-          disabled={isPending}
+          disabled={busy}
         >
           그대로 둡니다
         </Button>
@@ -2678,14 +3233,22 @@ function RemovalConfirm({
 function UnfixConfirm({
   label,
   isPending,
-  errorMessage,
+  busy,
+  error,
   onCancel,
   onConfirm,
 }: {
   /** `매주 목 21:00` */
   readonly label: string;
+  /** 이 블록의 해제 요청이 진행 중 — 진행 **문구**만 바꾼다(2차 K4). */
   readonly isPending: boolean;
-  readonly errorMessage: string | null;
+  /** 버튼을 막는다(해제 요청이 진행 중). */
+  readonly busy: boolean;
+  /**
+   * 이 블록의 해제 실패 — 확인 버튼 바로 위에 그린다(4차 N1). 패널이 **열려 있을 때만** 온다. 접혀 있는 동안 온 실패와
+   * 규칙이 끝나 고정 줄(과 이 패널)이 사라진 뒤의 실패는 부모가 조치 줄 위에 그린다(2차 K1 · `panelOpen` 머리말).
+   */
+  readonly error: Error | null;
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
 }) {
@@ -2713,17 +3276,13 @@ function UnfixConfirm({
           주세요.
         </li>
       </ul>
-      {errorMessage === null ? null : (
-        <HelperText tone="error" role="alert">
-          {errorMessage}
-        </HelperText>
-      )}
+      <ActionFailure action="unfix" error={error} />
       <div className="flex flex-wrap gap-2">
         <Button
           variant="destructive"
           size="sm"
           onClick={onConfirm}
-          disabled={isPending}
+          disabled={busy}
         >
           {isPending ? "푸는 중…" : "고정을 풉니다"}
         </Button>
@@ -2731,7 +3290,7 @@ function UnfixConfirm({
           variant="ghost"
           size="sm"
           onClick={onCancel}
-          disabled={isPending}
+          disabled={busy}
         >
           그대로 둡니다
         </Button>
@@ -2761,6 +3320,29 @@ function failureSentence(error: Error): string {
 }
 
 /**
+ * 조치 실패 한 건 — 빨간 `ErrorState`(§4 — 빨강은 실패 전용). 확인 패널 안(확인 버튼 위)과 조치 줄 위 공통 자리,
+ * 소요 시간 · 다시 참가하기 자리가 **같은 모양**으로 그린다(4차 N1 · N5). `null` 이면 아무것도 그리지 않는다.
+ * ★ 문장은 `failureSentence` 를 거친 `description`(14px)이다. `detail` 은 12px mono 라 문장 자리가 아니고(§4 — 문장은
+ *   14px 아래로 내리지 않는다), 원문을 그대로 올리면 네트워크 실패가 "Failed to fetch" 로 나온다.
+ */
+function ActionFailure({
+  action,
+  error,
+}: {
+  readonly action: DialogAction;
+  readonly error: Error | null;
+}) {
+  if (error === null) return null;
+  return (
+    <ErrorState
+      title={ACTION_FAILURE_TITLE[action]}
+      description={failureSentence(error)}
+      className="py-4"
+    />
+  );
+}
+
+/**
  * "지금은 할 수 없음" 안내 — 주황 면 + 잉크 문장(§4: 주황은 면과 아이콘, 문장은 잉크 · 14px). `ErrorState` 를
  * 쓰지 않는다 — 그것은 빨강(실패 전용)이고 서버 문장을 `detail`(12px mono)로 그렸다(E7).
  *
@@ -2786,7 +3368,7 @@ function FixRefusal({
           className="mt-0.5 shrink-0 text-tertiary"
         />
         <span>
-          <strong className="font-semibold">고정할 수 없습니다</strong> —{" "}
+          <strong className="font-semibold">{FIX_REFUSED_TITLE}</strong> —{" "}
           {sentence}
         </span>
       </p>
@@ -2917,8 +3499,8 @@ function readServerHasStarted(): boolean | null {
  *     "지금은 할 수 없음" 이다(E7). 문장을 **부모에게 올리고**(`onRefused(sentence)`) 이 패널은 접힌다 — 부모가
  *     조치 줄에 "고정할 수 없습니다 — {서버 문장}" 을 남기고(`FixRefusal`, 5라운드 F3) 이 블록과 묶음 목록을 다시
  *     읽는다(4라운드 D5: 거절은 대개 화면이 낡았다는 뜻이다). 패널 안에 두면 다시 읽은 블록이 이미 고정일 때 버튼과
- *     함께 사라진다. 실패(5xx · 네트워크)만 이 패널의 `ErrorState`(빨강)이고, 문장은 `description`(14px)으로 싣고
- *     다시 묻기 버튼을 단다.
+ *     함께 사라진다. 미리보기 실패(5xx · 네트워크)는 이 패널의 `ErrorState`(빨강)이고, 문장은 `description`(14px)으로
+ *     싣고 다시 묻기 버튼을 단다.
  *   · 준비 — 무엇이 일어나는지를 먼저 말한다: 언제(요일·시각) · 무엇을(보스 수) · 누구와(참가자 수), 보스마다 가는
  *     사람이 다르면 보스별 명단과 "매주 모든 보스에 M명"(`RosterWarning` — 4라운드), 블록 밖에서 함께 고정되는
  *     보스(이름 — E3), 흡수할 다음 회차(보스 수), 처음 자동으로 잡히는 날짜, 보스 사이 쉬는 간격이 다음 회차부터
@@ -2938,13 +3520,15 @@ function readServerHasStarted(): boolean | null {
  *   것은 미리보기의 회차 첫 시작(`startsAt`)과 지금이다(블록의 시작이 아니다 — 블록이 회차의 뒤 절반일 수 있다).
  * ★ 저장 실패도 같은 갈래다. 거절(4xx — 그사이 바뀜 · 이미 고정)은 부모가 조치 줄에 남기고 이 패널을 접는다
  *   (`fix.onError`) — 같은 내용으로 다시 눌러도 같은 답이며, 문장이 "확인창을 다시 열어 주세요" 다. 그래서 `error` 로는
- *   **실패만** 온다(5xx · 네트워크) — 빨강이고 고정하기를 남긴다(다시 눌러 볼 수 있다).
+ *   **실패만** 온다(5xx · 네트워크) — 빨강이고 고정하기 바로 위에 서며, 고정하기를 남긴다(다시 눌러 볼 수 있다).
+ *   패널이 접혀 있는 동안 온 실패(같은 블록을 다시 연 창)는 부모가 조치 줄 위에 그린다(4차 N1 · `panelOpen` 머리말).
  * ★ 미리보기는 이 패널 **안**에서만 묻는다 — 패널이 닫히면 관찰자가 사라지고 `previewQueryOptions` 의
  *   gcTime 0 이 답을 버린다. 다시 열면 언제나 새로 묻는다.
  */
 function FixConfirm({
   seedRunIds,
   isPending,
+  busy,
   error,
   onCancel,
   onRefused,
@@ -2952,8 +3536,14 @@ function FixConfirm({
 }: {
   /** 이 블록의 런 id — 서버가 회차를 펼칠 시드. */
   readonly seedRunIds: readonly RunId[];
+  /** 이 블록의 저장이 진행 중 — 진행 **문구**만 바꾼다(2차 K4). */
   readonly isPending: boolean;
-  /** 저장(`fix`) **실패**(5xx · 네트워크)만. 거절(4xx)은 부모가 조치 줄에 남긴다. 미리보기 실패는 이 컴포넌트가 직접 그린다. */
+  /** 저장이 진행 중 — 버튼을 막고 미리보기를 다시 묻지 않는다(6차 G1). */
+  readonly busy: boolean;
+  /**
+   * 이 블록의 저장(`fix`) **실패**(5xx · 네트워크)만 — 고정하기 바로 위에 그리고, 그동안 미리보기를 다시 묻지 않는다
+   * (아래 `enabled` 7차 H1). 거절(4xx)은 부모가 조치 줄에 남긴다. 미리보기 실패는 이 컴포넌트가 따로 그린다.
+   */
   readonly error: Error | null;
   readonly onCancel: () => void;
   /**
@@ -2979,7 +3569,7 @@ function FixConfirm({
         실패한 동안은 받아 둔 미리보기로 "고정하기" 를 다시 누르게 둔다. 패널을 다시 열면 `fix.reset()` 과 다시 마운트로
         새로 묻고, 미리보기 실패의 "다시 시도"(`refetch()`)는 꺼져 있어도 동작한다.
     */
-    enabled: !isPending && error === null,
+    enabled: !busy && error === null,
     // ★ 거절 알림은 요청이 거절된 **그 자리**(queryFn)에서 한 번 — 효과(useEffect)로 오류 상태를 지켜보지 않는다.
     //   `previewQueryOptions` 는 재시도하지 않으므로 요청 한 번에 알림 한 번이다.
     // ★ 답이 오기 전에 패널이 닫혔으면(취소 · 창 닫기 · 블록이 사라짐) 알리지 않는다(5라운드 F3). 부모가 거절 문장을
@@ -3006,7 +3596,7 @@ function FixConfirm({
   );
 
   const cancelButton = (
-    <Button variant="ghost" size="sm" onClick={onCancel} disabled={isPending}>
+    <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
       취소
     </Button>
   );
@@ -3124,18 +3714,12 @@ function FixConfirm({
           ? "하면 시작 전인 다음 일정들이 지워집니다(이 일정은 남습니다)."
           : "하면 시작 전인 일정은 이 일정까지 함께 지워집니다."}
       </p>
-      {error === null ? null : (
-        <ErrorState
-          title="고정하지 못했습니다"
-          description={failureSentence(error)}
-          className="py-4"
-        />
-      )}
+      <ActionFailure action="fix" error={error} />
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           onClick={() => onConfirm(preview, expectedOf(preview))}
-          disabled={isPending}
+          disabled={busy}
         >
           {isPending ? "고정하는 중…" : "고정하기"}
         </Button>
