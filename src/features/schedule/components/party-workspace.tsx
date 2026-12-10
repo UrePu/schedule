@@ -697,6 +697,17 @@ export function PartyWorkspace({ viewerPersonId }: PartyWorkspaceProps) {
     },
     invalidate: (input) => [
       queryKeys.db.party.members(input.partyId),
+      /*
+        ★ 파티 캐릭터(`party_participants.character_id`)는 `runCharacterOf` 의 둘째 출처다(2026-12-10, §2.4
+          Rule 5). 이 값을 읽는 목록이 셋 더 있고, `members(partyId)` 는 그 어느 것의 접두사도 아니다.
+          · `myBundles()` — 일정 잡기 창의 판 줄 캐릭터(`memberCharacters`) · 분(`memberBossMinutes`) ·
+            `myCharacterName`. 빼면 캐릭터를 바꾸고 돌아간 창이 60초 동안 옛 캐릭터로 판을 그린다.
+          · `bundles(partyId)` — 묶음 카드의 `partyCharacterName` · `runBossMinutes`. `myBundles()` 와 형제다.
+          · `list()` — 파티 카드(`/parties` · 일정 잡기 카드)가 구성원의 파티 캐릭터를 임베드한다.
+      */
+      queryKeys.db.party.myBundles(),
+      queryKeys.db.party.bundles(input.partyId),
+      queryKeys.db.party.list(),
       queryKeys.db.runs.root(),
     ],
     rollbackTitle: "파티 참여 캐릭터를 저장하지 못했습니다",

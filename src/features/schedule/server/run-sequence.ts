@@ -8,8 +8,10 @@ import type { ScheduledRun } from "@/types/domain";
 import { pickRunCharacterId } from "../lib/run-defaults";
 import {
   RUN_SEQUENCE_MAX_BUNDLES,
+  RUN_SEQUENCE_MAX_ROUND_BOSSES,
   RUN_SEQUENCE_MIN_BUNDLES,
   type RunSequenceBundle,
+  type RunSequenceRound,
 } from "../types";
 import {
   commitPartyRuns,
@@ -22,22 +24,25 @@ import {
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
- * 묶음 그룹(돌먹 판들)을 **이어서** 잡는다 (2026-12-10)
+ * 한 파티의 판(묶음)들을 **이어서** 잡는다 (2026-12-10)
  * ═════════════════════════════════════════════════════════════════════════════
  *
- * 발주: *"돌먹이나 묶음을 한번에 넣는방법"* → *"1묶음 1 카드. 누르면 상세정보로"*. 같은 사람 · 같은
- * 보스인 묶음(캐릭터만 다른 `본캐 림흉 돌먹` · `은월 림흉 돌먹` …)을 일정 잡기 창이 카드 하나로
- * 묶고(`lib/bundle-groups.ts`), 그 상세에서 고른 판 · 보스 · 사람으로 이 함수가 이어 잡는다.
+ * 발주: *"돌먹이나 묶음을 한번에 넣는방법"* → *"1묶음 1 카드. 누르면 상세정보로"* → *"여기있는 파티
+ * 묶음으로 보고싶다는거였는데 일정 짤때"*. 일정 잡기 창이 파티 하나를 카드 한 장으로 보여 주고
+ * (`lib/bundle-groups.ts`), 그 파티 상세에서 체크한 판마다 **그 판에서 잡을 보스**와 공통 참여자로 이 함수가
+ * 이어 잡는다.
  *
- * ★ 묶음 하나하나는 **일정표 등록 창이 그 묶음을 골라 같은 보스 · 사람만 체크해 잡은 것**과 같다:
- *   보스 = 그 묶음 보스 중 `bossDifficultyIds` 에 든 것(생략 = 전부, 묶음 순서) · 참가자 · 1/n 분모 =
- *   계획이 **자기가 읽은** 지금 구성원(∩ `participantPersonIds`) · 내 캐릭터 = `pickRunCharacterId`
- *   (묶음 → 파티 → 본캐 — 등록 창 · 고정팟과 같은 함수) · 소요 시간은 보내지 않는다(서버 우선순위로
- *   접힌다 — 판마다 캐릭터가 달라 분이 다르다).
- * ★ 일정 잡기 창은 보스 · 사람을 **언제나 명시해서** 보낸다(2026-12-10 2라운드). 생략 경로("전부")는
- *   계약에 남아 있지만, 생략하면 캐시가 낡은 동안 더해진 사람 · 보스가 화면이 말한 수 밖에서 잡힌다.
- *   명시하면 잡히는 것은 언제나 화면이 말한 것이고, 그사이 **빠진** 사람 · 보스는 ⊆ 검사에서 그 판
- *   이름을 붙인 400 으로 드러난다.
+ * ★ **판은 모두 한 파티의 묶음이어야 한다**(계약 — 섞이면 400, 판정은 모든 판의 구성원 확인 뒤). 참여자 목록
+ *   하나를 판마다 공유하는 것이 그 파티의 구성원이라서다.
+ * ★ 판 하나하나는 **일정표 등록 창이 그 묶음을 골라 같은 보스 · 사람만 체크해 잡은 것**과 같다:
+ *   보스 = 그 판의 `bossDifficultyIds`(그 묶음 보스의 부분집합 — 아니면 400, 잡히는 순서는 **그 묶음의
+ *   순서**) · 참가자 · 1/n 분모 = 계획이 **자기가 읽은** 지금 구성원(∩ `participantPersonIds`) · 내 캐릭터 =
+ *   `pickRunCharacterId`(묶음 → 파티 → 본캐 — 등록 창 · 고정팟과 같은 함수) · 소요 시간은 보내지 않는다
+ *   (서버 우선순위로 접힌다 — 판마다 캐릭터가 달라 분이 다르다).
+ * ★ 보스는 판마다 **언제나 명시**된다(보스 생략 경로는 없다). 판마다 보스 집합이 달라 공통 한 벌로는
+ *   말할 수 없고, 생략하면 캐시가 낡은 동안 더해진 보스가 화면이 말한 수 밖에서 잡힌다. 그사이 **빠진**
+ *   보스는 ⊆ 검사에서 그 판 이름을 붙인 400 으로 드러난다. 사람도 창은 언제나 명시해 보낸다(생략 =
+ *   전원 경로는 계약에만 남아 있다).
  * ★ **전부 계획한 뒤에 쓴다**(`PartyRunsPlan` 머리말). i 번째 시작 = (i-1) 번째 계획의 끝. 하나라도
  *   계획이 거절되면 아무것도 쓰지 않고 그 상태 코드로 답하며, 문장 앞에 `N번째 판 · 이름` 을 붙인다.
  *   같은 파티의 두 묶음이 붙어 있어도 반열린 구간 `[시작, 끝)` 이라 서로 겹치지 않는다 —
@@ -111,7 +116,7 @@ async function loadSequenceBundles(
  * 묶음 하나를 **등록 창이 보낼 값**으로 푼다. 쓰지 않는다.
  *
  * ★ 남의 파티 묶음은 "없다" 와 **같은 400** 이다. 403 으로 가르면 아무 id 로 그 묶음이 있는지
- *   알아낼 수 있다. 이름도 구성원 확인 **뒤에만** 붙인다(그 전에는 `N번째 묶음`).
+ *   알아낼 수 있다. 이름도 구성원 확인 **뒤에만** 붙인다(그 전에는 `N번째 판` 뿐이다).
  */
 async function prepareBundle(
   db: AdminDb,
@@ -119,8 +124,8 @@ async function prepareBundle(
   index: number,
   row: SequenceBundleRow | undefined,
   candidateCharacterIds: readonly string[],
-  /** 갈 보스 부분집합. `null` = 그 묶음 보스 전부. */
-  bossSubset: ReadonlySet<string> | null,
+  /** 이 판에서 갈 보스 — 그 묶음 보스의 부분집합이어야 한다(`RunSequenceRound.bossDifficultyIds`). */
+  bossSubset: ReadonlySet<string>,
 ): Promise<PreparedBundle> {
   const ordinal = `${String(index + 1)}번째 판`;
   if (row === undefined) {
@@ -157,20 +162,16 @@ async function prepareBundle(
       부분집합은 **묶음 순서로** 걸러 낸다(보낸 순서가 아니다) — 판마다 보스 순서는 그 묶음의 것이다.
       묶음에 없는 보스가 섞였으면 거절한다. 조용히 빼면 화면이 말한 건수와 잡힌 건수가 갈라진다.
     */
-    if (bossSubset !== null) {
-      const missing = [...bossSubset].some(
-        (bossId) => !bundleBossIds.includes(bossId),
+    const missing = [...bossSubset].some(
+      (bossId) => !bundleBossIds.includes(bossId),
+    );
+    if (missing) {
+      throw ApiError.badRequest(
+        "고른 보스 중 이 판에 없는 보스가 있습니다. 목록을 새로 불러와 주세요.",
       );
-      if (missing) {
-        throw ApiError.badRequest(
-          "고른 보스 중 이 판에 없는 보스가 있습니다. 목록을 새로 불러와 주세요.",
-        );
-      }
     }
-    const bossIds =
-      bossSubset === null
-        ? bundleBossIds
-        : bundleBossIds.filter((bossId) => bossSubset.has(bossId));
+    const bossIds = bundleBossIds.filter((bossId) => bossSubset.has(bossId));
+    // 빈 부분집합은 앞(`createRunSequence`)에서 이미 거절했다 — 방어로만 남긴다.
     if (bossIds.length === 0) {
       throw ApiError.badRequest("갈 보스를 하나 이상 골라 주세요.");
     }
@@ -222,39 +223,52 @@ export async function createRunSequence(
   userId: string,
   input: {
     readonly scheduledAt: Date;
-    readonly bundleIds: readonly string[];
-    /** 갈 보스 부분집합. 생략 = 묶음마다 전부(`RunSequenceBody.bossDifficultyIds`). */
-    readonly bossDifficultyIds?: readonly string[];
+    /** 판과 그 판에서 잡을 보스. 배열 순서 = 잡히는 순서(`RunSequenceBody.rounds`). */
+    readonly rounds: readonly RunSequenceRound[];
     /** 갈 사람 부분집합. 생략 = 지금 구성원 전원(`RunSequenceBody.participantPersonIds`). */
     readonly participantPersonIds?: readonly string[];
   },
 ): Promise<RunSequenceResult> {
-  const { bundleIds } = input;
-  if (input.bossDifficultyIds?.length === 0) {
-    throw ApiError.badRequest("갈 보스를 하나 이상 골라 주세요.");
-  }
+  const { rounds } = input;
   if (input.participantPersonIds?.length === 0) {
     throw ApiError.badRequest("갈 파티원을 한 명 이상 골라 주세요.");
   }
-  const bossSubset =
-    input.bossDifficultyIds === undefined
-      ? null
-      : new Set(input.bossDifficultyIds);
   // 계획이 자기가 읽은 구성원과 교집합을 낸다(`PartyRunsMembersRequest`) — 여기서는 구성원을 읽지 않는다.
   const participants =
     input.participantPersonIds === undefined
       ? ("allMembers" as const)
       : { only: input.participantPersonIds };
   if (
-    bundleIds.length < RUN_SEQUENCE_MIN_BUNDLES ||
-    bundleIds.length > RUN_SEQUENCE_MAX_BUNDLES
+    rounds.length < RUN_SEQUENCE_MIN_BUNDLES ||
+    rounds.length > RUN_SEQUENCE_MAX_BUNDLES
   ) {
     throw ApiError.badRequest(
       `판(묶음)은 한 번에 ${String(RUN_SEQUENCE_MIN_BUNDLES)}개에서 ${String(RUN_SEQUENCE_MAX_BUNDLES)}개까지 잡을 수 있습니다.`,
     );
   }
+  const bundleIds = rounds.map((round) => round.bundleId);
   if (new Set(bundleIds).size !== bundleIds.length) {
     throw ApiError.badRequest("같은 판을 두 번 고를 수 없습니다.");
+  }
+  /*
+    판마다 보스 목록의 모양 — 라우트가 이미 거르지만, 이 함수가 계약의 마지막 경계다(묶음 id 중복 검사와
+    같은 근거). 어느 판인지 순번을 붙인다. 묶음 이름은 구성원 확인 뒤에만 붙인다(`prepareBundle` ★).
+  */
+  for (const [index, round] of rounds.entries()) {
+    const ordinal = `${String(index + 1)}번째 판`;
+    if (round.bossDifficultyIds.length === 0) {
+      throw ApiError.badRequest(`${ordinal}: 갈 보스를 하나 이상 골라 주세요.`);
+    }
+    if (round.bossDifficultyIds.length > RUN_SEQUENCE_MAX_ROUND_BOSSES) {
+      throw ApiError.badRequest(
+        `${ordinal}: 한 판에 등록할 수 있는 보스는 ${String(RUN_SEQUENCE_MAX_ROUND_BOSSES)}개까지입니다.`,
+      );
+    }
+    if (new Set(round.bossDifficultyIds).size !== round.bossDifficultyIds.length) {
+      throw ApiError.badRequest(
+        `${ordinal}: 한 판에서 같은 보스를 두 번 고를 수 없습니다.`,
+      );
+    }
   }
   if (Number.isNaN(input.scheduledAt.getTime())) {
     throw ApiError.badRequest("일정 시각을 해석할 수 없습니다.");
@@ -279,14 +293,14 @@ export async function createRunSequence(
       쪽(시간상)이 올라와 "1번째가 틀렸는데 3번째 이름으로 거절" 이 될 수 있다.
   */
   const settled = await Promise.allSettled(
-    bundleIds.map((bundleId, index) =>
+    rounds.map((round, index) =>
       prepareBundle(
         db,
         userId,
         index,
-        rows.get(bundleId),
+        rows.get(round.bundleId),
         candidateCharacterIds,
-        bossSubset,
+        new Set(round.bossDifficultyIds),
       ),
     ),
   );
@@ -294,6 +308,19 @@ export async function createRunSequence(
   for (const outcome of settled) {
     if (outcome.status === "rejected") throw outcome.reason;
     prepared.push(outcome.value);
+  }
+  /*
+    ★ **한 번에 잡는 판은 한 파티의 것이다** — 계약이다(`RunSequenceBody.rounds` · 라우트 머리말). 화면은 파티
+      상세 하나의 판만 보내고, 참여자 목록도 그 파티의 구성원 하나를 판마다 공유한다. 두 파티가 섞이면 그
+      목록이 한쪽에는 구성원이 아니어서 `N번째 판` 의 400 으로 우연히 막히거나(구성원이 겹치면 그마저도
+      통과해) 화면이 말하지 않은 파티에 일정이 잡힌다.
+    ★ 판정은 **모든 판의 구성원 확인을 통과한 뒤**다(`prepareBundle`). 그 전에 하면 내가 낄 수 없는 파티의
+      묶음 id 로 "다른 파티의 묶음이다" 를 알아낼 수 있다 — 남의 묶음은 "없다" 와 같은 400 이어야 한다.
+  */
+  if (new Set(prepared.map((bundle) => bundle.partyId)).size > 1) {
+    throw ApiError.badRequest(
+      "한 번에 잡는 판은 모두 같은 파티의 묶음이어야 합니다.",
+    );
   }
 
   /*

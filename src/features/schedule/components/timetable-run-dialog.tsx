@@ -11,11 +11,16 @@ import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import {
+  BossFaceRow,
   BossIcon,
   MemberFace,
+  MemberFaceRow,
   MyCharacterMark,
   PartyOptionGrid,
   SeatNumber,
+  myPartyLens,
+  resolveMyPartyOption,
+  type MyPartyLens,
   type PartyOptionData,
   type PartyOptionMine,
 } from "@/components/domain";
@@ -41,7 +46,10 @@ import {
   resolveBossDuration,
   type CharacterBossMinutes,
 } from "@/lib/domain/boss-duration-estimate";
-import { participantLabel } from "@/lib/domain/participant-label";
+import {
+  participantLabel,
+  type ParticipantIdentity,
+} from "@/lib/domain/participant-label";
 import { describeStaleBossMentions } from "@/lib/domain/party-title";
 import { dbQueryOptions, queryKeys } from "@/lib/query-keys";
 import {
@@ -77,7 +85,12 @@ import {
   fixedSlotInstant,
   fixedSlotTimeOf,
 } from "../lib/fixed-slot";
-import { groupBundles, type BundleListEntry } from "../lib/bundle-groups";
+import {
+  findPartyGroup,
+  groupBundlesByParty,
+  partyBossUnion,
+  type PartyBundleGroup,
+} from "../lib/bundle-groups";
 import type { DayRow } from "../lib/overlay-layout";
 import {
   DEFAULT_DURATION_MINUTES,
@@ -86,8 +99,10 @@ import {
 import {
   RUN_SEQUENCE_MAX_BUNDLES,
   RUN_SEQUENCE_MIN_BUNDLES,
+  type BundleMemberCharacterWire,
   type BundleOptionWire,
   type PartyBundleBossWire,
+  type RunSequenceRound,
 } from "../types";
 
 /**
@@ -233,7 +248,23 @@ function bundleEnd(
   return new Date(startsAt.getTime() + totalMinutes * 60_000);
 }
 
-/** 묶음 그룹 — 판 하나의 **예상** 구간. */
+/**
+ * 파티 상세 — 판 하나의 **계획**. 화면이 그리는 값과 보내는 값이 같은 변수다(`goingBosses` 와 같은 규칙).
+ */
+interface RoundPlan {
+  readonly bundle: BundleOptionWire;
+  /** 판 체크가 켜져 있는가. */
+  readonly checked: boolean;
+  /**
+   * 이 판에서 **실제로 잡힐 보스** = 그 묶음 보스 ∩ 켜진 보스, **묶음 순서**. 보내는 `bossDifficultyIds` 가
+   * 바로 이것이다. 비었으면 이 판은 건너뛰고 보내지 않는다.
+   */
+  readonly bosses: readonly PartyBundleBossWire[];
+  /** 보스 체크에서 꺼져 이 판에서 빠지는 보스 — 판 줄이 "무엇이 빠졌나" 를 말하는 재료. */
+  readonly droppedBosses: readonly PartyBundleBossWire[];
+}
+
+/** 파티 상세 — 판 하나의 **예상** 구간. */
 interface SequencePreviewRow {
   readonly bundleId: string;
   readonly startsAt: Date;
@@ -243,18 +274,17 @@ interface SequencePreviewRow {
 }
 
 /**
- * 체크한 판들을 **서버(`createRunSequence`)와 같은 규칙**으로 이어 붙인 예상 구간. 판마다
- * 보스 = 그 묶음 보스 중 `goingBossIds` 에 든 것(묶음 순서) · 참여자 = `goingPersonIds`(창이 **보내는
- * 바로 그 목록** — 서버가 판마다 그 목록을 그대로 참가자로 쓴다) · 본인 = 그 판에서 쓰일 내 캐릭터
- * (`pickRunCharacterId`)의 값 · 남 = 그 판 묶음의 `memberBossMinutes` · 분 = 편집 없는
- * `resolveBossDuration`. i 번째 시작 = (i-1) 번째 끝.
+ * 보낼 판들을 **서버(`createRunSequence`)와 같은 규칙**으로 이어 붙인 예상 구간. 판마다
+ * 보스 = 그 판의 `bosses`(묶음 보스 ∩ 켜진 보스, 묶음 순서 — 보내는 바로 그 목록) · 참여자 =
+ * `goingPersonIds`(창이 **보내는 바로 그 목록** — 서버가 판마다 그 목록을 그대로 참가자로 쓴다) · 본인 =
+ * 그 판에서 쓰일 내 캐릭터(`pickRunCharacterId`)의 값 · 남 = 그 판 묶음의 `memberBossMinutes` · 분 = 편집
+ * 없는 `resolveBossDuration`. i 번째 시작 = (i-1) 번째 끝.
  * ⚠️ "예상" 이다 — 목록 캐시(60초)가 낡았으면 서버가 읽는 묶음 분 · 사람 값과 다를 수 있고, 저장은
  *    언제나 서버 값이다. 성공 토스트는 서버가 돌려준 구간을 적는다.
  */
 function previewSequence(
   startsAt: Date,
-  picked: readonly BundleOptionWire[],
-  goingBossIds: ReadonlySet<string>,
+  rounds: readonly Pick<RoundPlan, "bundle" | "bosses">[],
   goingPersonIds: readonly string[],
   characters: readonly RunCharacterOption[],
   viewerPersonId: PersonId | null,
@@ -262,7 +292,7 @@ function previewSequence(
   const candidateIds = characters.map((entry) => entry.characterId);
   const rows: SequencePreviewRow[] = [];
   let cursor = startsAt;
-  for (const bundle of picked) {
+  for (const { bundle, bosses } of rounds) {
     const myCharacterId = pickRunCharacterId(
       candidateIds,
       bundle.myCharacterId,
@@ -275,9 +305,6 @@ function previewSequence(
         personId === viewerPersonId
           ? myMinutes
           : (bundle.memberBossMinutes[personId] ?? null),
-    );
-    const bosses = bundle.bosses.filter((boss) =>
-      goingBossIds.has(boss.bossDifficultyId),
     );
     const endsAt =
       bundleEnd(cursor, bosses, NO_DURATION_EDITS, participants) ?? cursor;
@@ -297,13 +324,13 @@ function previewSequence(
   return rows;
 }
 
-/** 주 경계 안내 문장 — 단건 · 그룹이 같은 글자를 쓴다. */
+/** 주 경계 안내 문장 — 단건 · 파티 상세가 같은 글자를 쓴다. */
 const CROSS_WEEK_NOTE =
   "목 00:00 뒤에 시작하는 보스는 다음 주 일정·결정석으로 잡힙니다.";
 
 /**
  * 보스 시작 시각 중 하나라도 `startsAt` 과 **다른 주차**인가(= 목 00:00 을 넘겨 다음 주 일정 · 결정석이
- * 되는 보스가 있는가). 단건 상세와 그룹 상세가 이 함수 하나를 부른다.
+ * 되는 보스가 있는가). 단건 상세와 파티 상세가 이 함수 하나를 부른다.
  * ★ 끝 시각이 아니라 **시작 시각**으로 본다 — 주차는 런의 시작으로 정해진다(§1). 수 23:40 에 시작해
  *   00:10 에 끝나는 보스는 이번 주다.
  */
@@ -313,7 +340,7 @@ function startsCrossWeek(startsAt: Date, bossStarts: readonly Date[]): boolean {
 }
 
 /**
- * 쓰기가 끝난 뒤(성공 · 실패 모두) 무효화할 주차 — 단건 · 그룹이 같은 규칙을 쓴다.
+ * 쓰기가 끝난 뒤(성공 · 실패 모두) 무효화할 주차 — 단건 · 파티 상세가 같은 규칙을 쓴다.
  *
  * ★ 시작 주 + **실제로 잡힌 런들의 주**. 목 00:00 을 넘겨 잡힌 뒤 보스는 다음 주차 키를 갖는다(§1 —
  *   주차는 런의 시작 시각으로 정해진다). 수 23:40 에 보스 둘이면 뒤 런은 W+1 이다.
@@ -469,21 +496,26 @@ function clockFrom(base: Date, at: Date): string {
  *   소요 시간이 깔릴 수 있었다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * ★ 2026-12-10 — 시작 시각을 **창에서** 바꾸고, 돌먹 판들은 **카드 하나**로 잡는다
+ * ★ 2026-12-10 — 시작 시각을 **창에서** 바꾸고, 목록은 **파티 하나 = 카드 한 장**이다
  * ─────────────────────────────────────────────────────────────────────────────
- * 발주: *"돌먹이나 묶음을 한번에 넣는방법. 그리고 일정 추가를 6시 전에 하는 방법 추가좀"* →
- * *"여러묶음 이러지말고 그냥 한 묶음은 한 뭉탱이로 보여주라니까? (…) 1묶음 1 카드. 누르면 상세정보로"*
+ * 발주(받은 순서): *"돌먹이나 묶음을 한번에 넣는방법. 그리고 일정 추가를 6시 전에 하는 방법 추가좀"* →
+ * *"여러묶음 이러지말고 그냥 한 묶음은 한 뭉탱이로 보여주라니까? (…) 1묶음 1 카드. 누르면 상세정보로"* →
+ * `/parties` 의 `라온 — 2명 · 보스 8` 카드를 보이며 *"2명 보스 8묶음 인데 이건 어디있는거임??"* →
+ * *"아니.. 여기있는 파티 묶음으로 보고싶다는거였는데 일정 짤때"*
  *
  *   시간 → 격자 축은 18:00~24:30 고정이라(발주자가 정한 모양이다) 칸으로는 18시 전을 누를 수
  *          없다. 그래서 위 "누른 칸이 시작 시각이다" 는 **초기값**으로 물러났다 — 창 맨 위의
  *          요일 · 시작 시각이 실제 값이고, 안 건드리면 누른 칸 그대로다(`editedStartsAt`).
- *   묶음 → 같은 사람 · 같은 보스인 묶음들(대개 캐릭터만 다른 돌먹 판들)은 목록에서 **카드 한 장**이다
- *          (`lib/bundle-groups.ts`). 누르면 그룹 상세 — 판 · 보스 · 참여자가 **전부 체크된 채**
- *          나오고(이미 고정팟인 판만 빠진 채), 끈 것만 빼고 판들을 앞 판이 끝나는 시각에 이어 잡는다
- *          (`POST /api/schedule/runs/sequence`). 판마다 캐릭터가 달라 분이 다르므로 소요 시간 칸과
- *          고정팟은 없고, 그 일은 판 줄의 `이 판만 따로 →` 가 여는 단건 상세에서 한다. 그룹이 아닌
- *          묶음은 예전 단건 상세 그대로다.
- *          (같은 날 먼저 들인 "여러 묶음 연달아" 스위치 · 다중 체크 목록은 발주자가 거절해 걷어냈다.)
+ *   목록 → 발주자의 "묶음 1개" 는 **`/parties` 에 보이는 파티 하나**다. 묶음 목록을 파티로 모아
+ *          (`lib/bundle-groups.ts`) 파티마다 카드 한 장이고, 카드는 `/parties` 의 파티 카드와 **같은
+ *          함수**(`resolveMyPartyOption` · `PartyOption`)로 만든다(`partyCardOf` — 보스만은 서버의 12개 상한 값
+ *          대신 묶음 합집합이다). 활성 묶음이 1개인 파티를 누르면 예전 단건 상세,
+ *          2개 이상이면 **파티 상세** — 그 파티의 판(묶음) · 보스 합집합 · 참여자가 **전부 체크된 채**
+ *          나오고(이미 고정팟인 판만 빠진 채), 판마다 (그 판 보스 ∩ 켜진 보스)를 앞 판이 끝나는 시각에
+ *          이어 잡는다(`POST /api/schedule/runs/sequence`). 판마다 캐릭터가 달라 분이 다르므로 소요 시간
+ *          칸과 고정팟은 없고, 그 일은 판 줄의 `이 판만 따로 →` 가 여는 단건 상세에서 한다.
+ *          (같은 날 먼저 들인 "여러 묶음 연달아" 스위치 · 다중 체크 목록은 발주자가 거절해 걷어냈고,
+ *          R7-O 의 "같은 사람 · 같은 보스 묶음을 파티 경계 너머로 한 카드로" 는 위 넷째 발주로 대체됐다.)
  */
 
 export interface TimetableRunDialogProps {
@@ -518,57 +550,40 @@ const EMPTY_BUNDLE_BOSSES: readonly PartyBundleBossWire[] = [];
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
- * 묶음 줄의 **둘째 줄** — 소속 파티와 실제 보스
+ * 판(묶음) 줄의 **둘째 줄** — 이름이 보스와 어긋났을 때만 실제 보스
  * ═════════════════════════════════════════════════════════════════════════════
  *
- * 발주 신고(2026-10-19): *"일정 잡을땐 세대카 무고 가 있는데 파티관리에는 없음.
- * 이거 왜이러는거야?"*
+ * 이 줄(예전 `bundleSubtitle`)은 묶음 목록 카드의 둘째 줄이었고 두 가지를 적었다.
  *
- * ─────────────────────────────────────────────────────────────────────────────
- * 원인 — 묶음 이름이 **파티 이름 변경을 따라가지 않는다**
- * ─────────────────────────────────────────────────────────────────────────────
- * 묶음 이름은 1단계 백필 때 파티 이름을 **복사한 값**이고, 그 뒤 파티 이름이 바뀌어도
- * 따라가지 않는다. 그래서 이 창은 묶음 이름을, `/parties` 는 파티 이름을 보여 주고
- * 같은 것이 두 이름으로 보인다. 라이브 실측(2026-10-19, 활성 묶음 33건):
+ *   ① **소속 파티**(2026-10-19 신고: *"일정 잡을땐 세대카 무고 가 있는데 파티관리에는 없음"*) — 묶음
+ *      이름은 1단계 백필 때 파티 이름을 복사한 값이라 파티 개명을 따라가지 않는다(라이브 실측 활성 묶음
+ *      33건 중 5건이 달랐다). 이름은 자동으로 다시 짓지 않는다 — "일부러 다른 이름" 과 "나중에 개명" 을
+ *      가를 수 없고, 덮으면 `(돌먹)` 처럼 사람이 더한 정보가 사라진다.
+ *   ② **보스 어긋남**(2026-10-17 파티원 신고: *"진듄더 세카데 4인을 익검4인으로 변경해서 일정
+ *      넣을려고하니까 보스일정에 안나옴요"*) — 그 묶음은 목록에 있었고, 이름이 `진듄더 익세하카하적` 이라
+ *      `익검` 을 찾는 눈에 걸리지 않았을 뿐이다. 증상은 "틀렸다" 가 아니라 **"못 찾았다"** 였다
+ *      (판정 근거는 `findStaleBossMentions` 머리말).
  *
- *   세대카무고            → 파티 `카인 세카대 2인`   (신고된 그 줄)
- *   엔버 익세하적하카 2인 → 파티 `엔버 세카대 2인`
- *   진듄더 익세하카하적   → 파티 `진듄더 익검 4인` · `레테 익검 4인` · `보마 익검 4인`
- *
- * **28건은 두 이름이 같고 5건만 다르다.**
- *
- * ⚠️ **이름을 자동으로 다시 짓지 않는다.** "사용자가 일부러 묶음에 다른 이름을 줬다" 와
- *    "파티가 나중에 개명됐다" 를 **구분할 방법이 없고**(둘 다 그냥 `name <> party.name`
- *    이다), 구분할 수 없는 것을 덮으면 `(돌먹)` 처럼 사람이 더한 정보가 사라진다.
- *    그래서 고치는 것은 이름이 아니라 **보이는 것**이다 — 소속을 함께 적는다.
- *
- * ⚠️ **같을 때는 두 번 적지 않는다.** 2026-10-19 까지 이 줄은 `partyName` 을 **언제나**
- *    적었고, 그 결과 28건의 카드가 **같은 이름을 위아래로 두 번** 들고 있었다(위는
- *    `ink` + semibold, 아래는 `ink-muted`). 두 번 적힌 이름은 정보가 아니라 소음이고,
- *    더 나쁜 것은 그 소음 때문에 **진짜 다른 5건의 둘째 줄이 눈에 걸리지 않았다**는
- *    점이다 — 신고가 바로 그것이다. 다를 때만 적으면 그 줄은 "볼 때만 뜨는 줄" 이 된다.
- *
- * ★ `파티` 라는 **낱말을 붙인다.** 이름만 적으면 `카인 세카대 2인` 이 무엇인지(다른
- *   묶음? 캐릭터? 보스 줄임말?) 읽는 사람이 알 수 없다. 신고자가 찾던 곳이 바로
- *   `파티 관리` 이므로, 그 낱말이 화면에 있어야 질문이 사라진다.
- * ★ 보스 어긋남(2026-10-17)은 **그대로 유지**된다. 두 사실이 동시에 참일 수 있으므로
- *   한 줄에 `·` 로 잇는다 — `파티 레테 익검 4인 · 보스 익검 4인`.
- * ★ 둘 다 아니면 `null` 이고 **줄 자체가 없다**(`PartyOption` 이 `null` 이면 그리지
- *   않는다). 그래서 폭 400px 에서 줄이 늘어나는 카드는 5건뿐이고, 늘어난 줄도
- *   `truncate` 라 가로로 넘치지 않는다.
+ * ★ 2026-12-10 — 목록이 **파티 카드**가 되면서 묶음은 파티 상세의 **판 줄**로만 보인다. 판 줄은 언제나
+ *   한 파티의 것이고 머리에 그 파티 이름이 있으므로 ① 은 빠졌다(판마다 `파티 라온` 을 적으면 같은 말이
+ *   일곱 번이다). ② 는 남는다 — 판 이름이 거짓말을 하면 여전히 그 판을 못 알아본다. 판 줄은 실제로 잡힐
+ *   보스를 따로 적지만 그건 **켜진 보스만**이라, 묶음 전체가 무엇인지는 이 줄이 말한다.
+ * ★ 어긋나지 않았으면 `null` 이고 줄 자체가 없다. 주황 경고로 두지 않는다 — 이 창에서는 묶음 이름을
+ *   고칠 수 없고(집은 `/parties` 의 묶음 편집), 고칠 수 없는 자리의 경고는 읽은 사람이 할 일이 없다.
+ *   고치는 길은 단건 상세(`이 판만 따로 →`)가 한 줄로 말한다.
  */
-function bundleSubtitle(bundle: BundleOptionWire): string | null {
-  const parts: string[] = [];
-  if (bundle.name !== bundle.partyName) parts.push(`파티 ${bundle.partyName}`);
-  if (bundle.staleBossMentions.length > 0) {
-    parts.push(`보스 ${bundle.autoName}`);
-  }
-  return parts.length === 0 ? null : parts.join(" · ");
+function roundSubtitle(bundle: BundleOptionWire): string | null {
+  return bundle.staleBossMentions.length > 0 ? `보스 ${bundle.autoName}` : null;
 }
 
 /**
- * 묶음 하나에서 **내가 데려갈 캐릭터** 표식 재료. 판정 근거는 창 안 `listOptions` 머리말
- * ("내 캐릭터는 서버가 푼 값") — 단독 카드 · 단건 상세 · 그룹 상세의 판 줄이 이 함수 하나를 쓴다.
+ * 묶음 하나에서 **내가 데려갈 캐릭터** 표식 재료 — 단건 상세 · 파티 상세의 판 줄이 이 함수 하나를 쓴다.
+ *
+ * ★ **내 캐릭터는 서버가 푼 값**이다(묶음 지정 → 파티 기본값). 그래서 `assigned` 가 **확정**이다 —
+ *   파티축 목록에서는 본캐 폴백과 지정을 가를 수 없어 `null`(모름)이 나오는데(`resolveMyPartyOption`
+ *   머리말), 묶음 payload 는 `myCharacterAssigned` 를 직접 싣고 온다.
+ * ★ `member` 는 **얼굴 재료**다. 묶음 payload 의 `members` 에서 캐릭터 이름이 같은 줄을 찾아 쓰고, 못 찾으면
+ *   이름만 담은 최소 brief 를 만든다 — 실루엣은 오류가 아니라 정상 상태다(§2.1.1).
  */
 function bundleMine(bundle: BundleOptionWire): PartyOptionMine {
   if (bundle.myCharacterName === null) return { member: null, assigned: false };
@@ -587,9 +602,11 @@ function bundleMine(bundle: BundleOptionWire): PartyOptionMine {
   };
 }
 
-/** 보스 얼굴 줄 재료 — 목록 카드가 읽는 최소 모양. */
-function bossBriefsOf(bundle: BundleOptionWire): PartyOptionData["bosses"] {
-  return bundle.bosses.map((boss) => ({
+/** 보스 얼굴 줄 재료 — 카드 · 판 줄이 읽는 최소 모양. */
+function bossBriefsOf(
+  bosses: readonly PartyBundleBossWire[],
+): PartyOptionData["bosses"] {
+  return bosses.map((boss) => ({
     bossDifficultyId: boss.bossDifficultyId,
     koreanName: boss.koreanName,
     difficulty: boss.difficulty,
@@ -597,59 +614,85 @@ function bossBriefsOf(bundle: BundleOptionWire): PartyOptionData["bosses"] {
 }
 
 /**
- * **묶음 그룹(돌먹 판들) 카드** 한 장 — `PartyOption` 이 그대로 그린다(형제 컴포넌트를 만들지 않는다;
- * 근거는 `party-option.tsx` 의 `subtitle` 머리말).
- * ★ 제목 = 첫 판의 **자동 이름**(보스 줄임말) + `N판`. 판마다 사람이 붙인 이름(`본캐 림흉 돌먹`)이
- *   다르므로 그중 하나를 제목으로 고르면 나머지 판이 안 보인다 — 같은 보스 집합이라 자동 이름은 같다.
- * ★ 둘째 줄 = 판마다 **다른 값**인 내 캐릭터 이름(없으면 그 판 이름)을 `·` 로 잇고, 같은 글자는 한 번만
- *   (2026-12-10 3라운드). 판 이름은 자동 이름끼리면 `림흉 2인 · 림흉 2인` 처럼 똑같아 아무것도 가르지 못한다.
- *   넘치면 자른다(`PartyOption` 의 `truncate`).
- * ★ 보스 얼굴은 첫 판의 것이다 — 그룹 열쇠가 같은 보스 집합이라 어느 판이든 같다.
- * ★ 사람은 **이름만** 넘긴다(캐릭터 칸을 비운 `PartyMemberBrief`, 3라운드). 첫 판 파티의 캐릭터 얼굴 · 캐릭터
- *   이름은 판마다 다른 값이라 카드 한 장에 적으면 다른 판에서는 거짓이다(그룹 상세의 참여자 줄과 같은 근거).
- *   그림이 없으면 `PartyOption` 이 실루엣을 그리고, 이름 줄은 `characterFirstName` 이 사람 이름으로 떨어진다.
- * ★ 내 캐릭터 표식은 **그리지 않는다**(`mine: null`). 판마다 다른 바로 그 값이라 한 장에 하나로 적을
- *   수 없고, 상세의 판 줄이 판마다 적는다(둘째 줄이 이름만 미리 보여 준다).
+ * **파티 카드** 한 장 — `/parties` 의 파티 카드(`party-bar.tsx` 의 `partyOptions`)와 **같은 함수**로 만든다.
+ * 목록 카드와 파티 상세 머리가 이 함수 하나를 읽는다(출처가 두 벌이면 같은 파티가 두 자리에서 다르게 보인다).
+ *
+ * ★ **보스는 언제나 묶음 합집합**(`partyBossUnion` — 상한 없음)이다. 서버 `Party.bosses` 는 쓰지 않는다: 12개에서
+ *   자르고(`MAX_PARTY_BOSS_BRIEFS`) 조회가 실패하면 조용히 `[]` 라, 카드와 상세의 보스 체크 목록이 갈라질 수 있다.
+ *   순서 규칙은 같으므로(묶음 번호 → `sort_order`) 보스 12개 이하인 파티는 `/parties` 카드와 같은 줄이다
+ *   (`partyBossUnion` 머리말 ⚠️).
+ * ★ **이름 · 인원 · 구성원**은 파티 목록(`partiesQuery`)에 그 파티가 있으면 그것이다 — 게스트 얼굴 메우기가 그
+ *   쿼리를 무효화해 새 얼굴이 그쪽으로 온다(`useGuestLookBackfill`). 없으면(처음 불러오는 중 · 실패 · 배포 스큐)
+ *   **묶음 payload** 의 값이다. 그 값도 파티 단위다 — 서버가 `fetchParties` 의 `Party.members` 를 묶음마다
+ *   그대로 싣는다(`fetchMyBundles` 의 `members: party.members`). 그래서 대체 카드도 얼굴 · 캐릭터 이름이 같고,
+ *   목록이 두 번째 쿼리를 기다리며 막히지 않는다.
+ * ★ **내 캐릭터**는 두 경우 모두 `resolveMyPartyOption(members, lens, undefined)` 다(`/parties` 의 고르지 않은
+ *   카드와 같은 값 — `/parties` 는 고른 파티 하나만 구성원 조회로 `assigned` 를 확정한다). 대체 카드에도 "나"
+ *   줄이 있으므로, 파티 목록이 늦게 와도 **카드 높이가 바뀌지 않는다.**
+ * ★ 카드의 `partyId` 는 **실제 partyId** 다. 누르면 `pickListEntry` 가 그 파티의 판 수로 갈라 연다.
+ * ★ 형제 컴포넌트를 만들지 않는다 — 그리는 것은 `PartyOption` 이 그대로 한다(근거는 `party-option.tsx`).
  */
-function groupOption(
-  groupId: string,
-  rounds: readonly BundleOptionWire[],
-): PartyOptionData | null {
-  const first = rounds[0];
-  if (first === undefined) return null;
-  const roundLabels = [
-    ...new Set(rounds.map((round) => round.myCharacterName ?? round.name)),
-  ];
+function partyCardOf(
+  group: PartyBundleGroup,
+  party: Party | undefined,
+  lens: MyPartyLens,
+): PartyOptionData {
+  const first = group.bundles[0];
+  const members = party?.members ?? first.members;
   return {
-    partyId: groupId,
-    name: `${first.autoName} · ${String(rounds.length)}판`,
-    subtitle: roundLabels.join(" · "),
-    memberCount: first.memberCount,
-    members: first.members.map(
-      (member): PartyMemberBrief => ({
-        displayName: member.displayName,
-        characterName: null,
-        characterLevel: null,
-        characterClass: null,
-        characterImageUrl: null,
-        isGuest: member.isGuest,
-      }),
-    ),
-    bosses: bossBriefsOf(first),
-    mine: null,
+    partyId: group.partyId,
+    name: party?.name ?? first.partyName,
+    memberCount: party?.memberCount ?? first.memberCount,
+    members,
+    bosses: bossBriefsOf(partyBossUnion(group.bundles)),
+    mine: resolveMyPartyOption(members, lens, undefined),
   };
 }
 
-/** 목록에서 그룹 하나를 찾는다. 재조회로 그룹이 깨졌으면(판이 1개로 줄었으면) `null`. */
-function findGroup(
-  entries: readonly BundleListEntry[],
-  groupId: string | null,
-): Extract<BundleListEntry, { readonly kind: "group" }> | null {
-  if (groupId === null) return null;
-  for (const entry of entries) {
-    if (entry.kind === "group" && entry.groupId === groupId) return entry;
-  }
-  return null;
+/**
+ * 판(묶음) 하나로 일정에 가면 **구성원마다 데려갈 캐릭터** — 구성원 번호순, 캐릭터가 없으면 그 사람의 표시명.
+ *
+ * ★ 같은 보스를 도는 판끼리(`라온` 의 `하대 하카 익세 2인` ×3) 판 줄을 가르는 유일한 값이다(M1, 2026-12-10).
+ *   서버가 `memberBossMinutes` 와 같은 함수로 고른 캐릭터다(`BundleOptionWire.memberCharacters`). 판 줄은 캐릭터
+ *   **이름만** 적는다 — 본캐 여부(`isMain`)는 단건 참여자 줄의 `participantLabel` 이 쓰는 값이다(P1).
+ * ★ **지도 순서를 그대로 쓴다**(N3). 서버가 `member_no` 순으로 채우고, 키가 UUID 라 객체 · JSON 이 넣은 순서를
+ *   지킨다(정수처럼 보이는 키만 앞으로 재정렬되는데 UUID 는 하이픈이 있어 그럴 수 없다 — 실측). 예전에는 구성원
+ *   조회가 오면 그 순서로 다시 늘어놓고 빈 값을 표시명으로 메워, 조회 전후로 줄의 순서 · 내용이 바뀌었다.
+ *   이제 빈 값도 서버가 표시명으로 채워 오므로(이름에 `null` 이 없다) 이 함수는 조회를 기다리지 않는다.
+ * ★ 표시명 대체는 `PartyMemberBrief.characterName` 머리말과 같은 규칙이다 — 캐릭터 없는 사람의 이름 자리에는
+ *   표시명이 서고, `캐릭터 미정` 같은 꼬리표는 붙이지 않는다(2026-09-02 발주).
+ * ★ 지도가 비었으면(옛 서버 응답 — `fetchMyBundles` 가 `{}` 로 접는다) 빈 배열이고, 판 줄은 그 줄을 그리지 않는다.
+ */
+function roundCharacterNames(bundle: BundleOptionWire): readonly string[] {
+  return Object.values(bundle.memberCharacters).map(
+    (character) => character.name,
+  );
+}
+
+/**
+ * 묶음 번호 표기 — **`N묶음`**(N2). `/parties` 의 묶음 목록(`party-bundle-list.tsx`) · 묶음 편집의 자동 이름
+ * (`bundle-editor-dialog.tsx`)이 쓰는 그 호칭이다. `N번` 은 참여자 자리 번호(`SeatNumber` — `N번 참가자`)라
+ * 섞으면 같은 창 안에서 "3번" 이 사람인지 묶음인지 갈리지 않는다. 판 줄 · 단건 머리 · 접근 이름이 이 함수 하나를
+ * 쓴다. 번호가 없는 묶음(트리거가 채우므로 실제로는 없다)은 `null`.
+ */
+function bundleNoLabel(bundle: BundleOptionWire): string | null {
+  return bundle.bundleNo === null ? null : `${String(bundle.bundleNo)}묶음`;
+}
+
+/**
+ * 판 줄의 **이름표** — 묶음 번호(`N묶음`) + 판 이름 + 구성원 캐릭터(M1). 체크박스 · `이 판만 따로` 의 접근 이름이
+ * 같은 글자를 쓰므로 줄마다 이름이 다르다(번호는 파티 안에서 유일하다 — §1.4, 재배열하지 않는다).
+ */
+function roundAccessibleLabel(
+  bundle: BundleOptionWire,
+  characterNames: readonly string[],
+): string {
+  const no = bundleNoLabel(bundle);
+  const head = no === null ? bundle.name : `${no} ${bundle.name}`;
+  if (characterNames.length > 0) return `${head} · ${characterNames.join(" · ")}`;
+  return bundle.myCharacterName === null
+    ? head
+    : `${head} · ${bundle.myCharacterName}`;
 }
 
 /**
@@ -660,6 +703,22 @@ function findGroup(
  * 붙는다. 비어 있는 상태는 하나이므로 객체도 하나다.
  */
 const NO_EXCLUSIONS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * `이 판만 따로 →` 로 파티 상세를 떠날 때 **저장해 두는 것**(L4, 2026-12-10). 단건 상세의 뒤로 버튼이 이 값으로
+ * 파티 상세를 되살린다 — 판 · 보스 · 사람 제외 집합까지. 단건 상세는 보스 · 사람 제외 집합을 같은 state 로 쓰므로
+ * (상세는 한 번에 하나만 열린다), 저장하지 않으면 단건에서 바꾼 체크가 파티 상세에 묻어 돌아오거나 반대로
+ * 파티 상세에서 끈 것이 사라진다.
+ * ★ 이름(`partyName`)은 떠난 순간의 값이다 — 뒤로 버튼 글자(`← 라온 판 목록`)가 목록 재조회 전에도 읽을 수 있게.
+ *   버튼은 지금 목록에 그 파티가 있으면 그 이름을 먼저 쓴다.
+ */
+interface PartyDetailReturn {
+  readonly partyId: string;
+  readonly partyName: string;
+  readonly excludedRoundIds: ReadonlySet<string>;
+  readonly excludedBossIds: ReadonlySet<string>;
+  readonly excludedPersonIds: ReadonlySet<string>;
+}
 
 /** 집합에서 하나를 켜고/끄는 순수 함수. 원본을 고치지 않는다(state 불변식). */
 function toggled(set: ReadonlySet<string>, id: string): ReadonlySet<string> {
@@ -697,18 +756,26 @@ export function TimetableRunDialog({
   const [pickedBundleId, setPickedBundleId] = useState<string | null>(null);
 
   /*
-    ── 묶음 그룹(돌먹 판들) 카드 (2026-12-10) ─────────────────────────────────────
-    ★ 고른 **그룹 카드**의 열쇠(`groupBundles` 의 `groupId`). `pickedBundleId` 와 동시에 서지 않는다 —
-      고르는 함수가 서로를 비운다.
+    ── 파티 상세 (2026-12-10) ────────────────────────────────────────────────────
+    ★ 고른 **파티 카드**의 partyId — 활성 묶음이 2개 이상인 파티를 눌렀을 때만 선다(1개면 단건 상세다,
+      `pickListEntry`). `pickedBundleId` 와 동시에 서지 않는다 — 고르는 함수가 서로를 비운다.
     ★ 판도 **빼기만 담는다**(아래 보스 · 파티원 제외 집합과 같은 규칙). 빈 집합 = 전 판이라, 재조회로 판이
       늘어도 초기값을 다시 심을 필요가 없다. 보스 · 파티원 체크는 단건 상세와 **같은 두 집합**을 쓴다 —
       상세는 한 번에 하나만 열리고, 고를 때마다 비운다.
-    ★ 예외 하나 — **이미 고정팟인 판은 처음 열 때 빼 둔다**(2026-12-10 2라운드, `pickGroup`). 매주 자동으로
-      잡히는 판을 그대로 두면 같은 주에 두 벌이 생긴다. 사용자가 다시 켜면 켜진 채다(처음 한 번만 심는다).
+    ★ 예외 하나 — **이미 고정팟인 판은 처음 열 때 빼 둔다**(`pickPartyGroup`). 매주 자동으로 잡히는 판을
+      그대로 두면 같은 주에 두 벌이 생긴다. 사용자가 다시 켜면 켜진 채다(처음 한 번만 심는다).
   */
-  const [pickedGroupId, setPickedGroupId] = useState<string | null>(null);
+  const [pickedGroupPartyId, setPickedGroupPartyId] = useState<string | null>(
+    null,
+  );
   const [excludedRoundIds, setExcludedRoundIds] =
     useState<ReadonlySet<string>>(NO_EXCLUSIONS);
+  /*
+    ★ 단건 상세를 **파티 상세에서** 열었으면(`이 판만 따로 →`) 돌아갈 곳(L4 — `PartyDetailReturn`). 목록에서 바로 연
+      단건이면 `null` 이고 뒤로는 목록이다. 목록 · 다른 파티를 고르는 모든 길이 비운다(`pickBundle` · `pickPartyGroup`).
+  */
+  const [partyDetailReturn, setPartyDetailReturn] =
+    useState<PartyDetailReturn | null>(null);
 
   /*
     ★ **빼기만 담는다**(머리말 2026-10-06). 비어 있는 집합이 곧 "보스 전부 · 파티원
@@ -817,16 +884,20 @@ export function TimetableRunDialog({
   });
 
   const bundles = bundlesQuery.data ?? EMPTY_BUNDLES;
-  /** 목록 카드 — 같은 사람 · 같은 보스인 묶음들은 한 장(`lib/bundle-groups.ts`), 나머지는 예전 그대로 한 장씩. */
-  const listEntries = useMemo(() => groupBundles(bundles), [bundles]);
+  /** 파티마다 판(활성 묶음)들 — 카드 한 장 = 파티 하나(`lib/bundle-groups.ts`). */
+  const partyGroups = useMemo(() => groupBundlesByParty(bundles), [bundles]);
 
   /**
-   * 파티 목록 — **얼굴 재료**로만 쓴다(게스트 얼굴 메우기 + 초상화 캐시).
+   * 파티 목록 — **카드 재료**와 얼굴 재료(게스트 얼굴 메우기 + 초상화 캐시).
    *
-   * ★ 묶음 payload 가 `members`(초상화 포함)를 이미 싣고 오므로 **고르는 데는 필요하지
-   *   않다.** 그런데 `useGuestLookBackfill` 은 `Party` 를 받아 돌고(그 훅이 파티 목록
-   *   쿼리를 무효화한다), 게스트 얼굴은 그 경로로만 채워진다. 쿼리는 이 창이 열릴 때
-   *   어차피 캐시에 있는 값이라 왕복이 늘지 않는다.
+   * ★ 2026-12-10 — 목록 카드가 **파티 카드**가 되면서 이 쿼리가 카드의 이름 · 인원 · 구성원 얼굴을 준다
+   *   (`partyCardOf`). **보스는 여기서 받지 않는다** — `Party.bosses` 는 12개 상한 · 실패 시 `[]` 라, 카드도 상세
+   *   머리도 묶음 합집합(`partyBossUnion`)을 쓴다. 새 조회가 아니다 — 이 창이 예전부터 들고 있던 쿼리이고, 이
+   *   창이 열릴 때 어차피 캐시에 있는 값이다.
+   * ★ 이 쿼리가 아직 없거나 실패해도 목록은 막히지 않는다 — 이름 · 인원 · 구성원이 묶음 payload 의 파티 단위
+   *   값으로 대체된다(`partyCardOf` — 같은 `Party.members` 에서 온 값이라 얼굴 · "나" 줄까지 같다).
+   * ★ `useGuestLookBackfill` 도 `Party` 를 받아 돈다(그 훅이 이 쿼리를 무효화한다) — 게스트 얼굴은 그
+   *   경로로만 채워진다.
    */
   const partiesQuery = useQuery({
     ...dbQueryOptions(queryKeys.db.party.list()),
@@ -853,26 +924,29 @@ export function TimetableRunDialog({
   const pickedBundle =
     bundles.find((bundle) => bundle.bundleId === pickedBundleId) ?? null;
   /*
-    ★ 고른 그룹 카드. 재조회로 그룹이 깨지면(판이 보관돼 1개가 됐거나 구성원이 바뀌어 열쇠가 달라지면)
-      `null` 이 되어 목록으로 돌아간다 — 깨진 그룹의 판을 화면이 계속 "같은 사람 · 같은 보스" 라고 말하지 않게.
-    ★ 단건이 서 있으면 그룹은 보지 않는다(고르는 함수가 서로를 비우므로 보통은 둘 다 서지 않는다).
+    ★ 고른 파티(파티 상세). 재조회로 그 파티의 활성 묶음이 모두 사라지면 `null` 이 되어 목록으로 돌아간다.
+      1개로 줄면 1판짜리 파티 상세로 남는다 — 그 판도 체크 · `이 판만 따로` 로 그대로 잡을 수 있다.
+    ★ 단건이 서 있으면 파티 상세는 보지 않는다(고르는 함수가 서로를 비우므로 보통은 둘 다 서지 않는다).
   */
   const pickedGroup =
-    pickedBundle === null ? findGroup(listEntries, pickedGroupId) : null;
+    pickedBundle === null
+      ? findPartyGroup(partyGroups, pickedGroupPartyId)
+      : null;
   /*
-    ★ **깨진 그룹의 선택은 지운다**(2026-12-10 2라운드). 깨진 뒤에도 id 가 남아 있으면, 재조회로 같은 열쇠가
-      다시 생기는 순간 목록을 보던 사람 앞에 그룹 상세가 **저절로** 다시 열리고 옛 제외(판 · 보스 · 사람)가
-      붙는다.
+    ★ **사라진 파티의 선택은 지운다**(2026-12-10 2라운드 규칙을 파티 기준으로 옮겼다). 사라진 뒤에도 id 가
+      남아 있으면, 재조회로 그 파티에 묶음이 다시 생기는 순간 목록을 보던 사람 앞에 파티 상세가 **저절로**
+      다시 열리고 옛 제외(판 · 보스 · 사람)가 붙는다.
     ★ 판정은 **묶음 목록 캐시가 바뀌는 순간**에 한다 — 쿼리 캐시 구독(외부 저장소와의 동기화)의 콜백이다.
       effect 본문에서 곧바로 setState 하면 린트(`react-hooks/set-state-in-effect`)가 막고(실측: error), 렌더 중
-      setState 는 하지 않는다. 깨진 그 렌더부터는 `pickedGroup === null` 이라 어차피 목록이 그려지므로, 여기서
+      setState 는 하지 않는다. 사라진 그 렌더부터는 `pickedGroup === null` 이라 어차피 목록이 그려지므로, 여기서
       지우는 것은 "다시 생겼을 때 저절로 열리는" 것을 막는 일이다.
-    ★ 단건이 서 있으면 `pickedGroupId` 는 이미 `null` 이라(`pickBundle`) 구독하지 않는다 — 제외 집합은 단건
-      상세와 같은 것이라, 단건을 보는 중에 비우면 그 체크가 날아간다.
+    ★ 판정 기준은 **그 파티의 활성 묶음이 하나라도 있는가** 하나다(`findPartyGroup` 과 같은 기준).
+    ★ 단건이 서 있으면 `pickedGroupPartyId` 는 이미 `null` 이라(`pickBundle`) 이 구독은 서지 않는다 — 단건은 아래
+      자기 구독이 맡는다. 제외 집합은 단건 상세와 같은 state 라, 단건을 보는 중에 여기서 비우면 그 체크가 날아간다.
     ★ 실패 문장은 지우지 않는다(목록 footer 가 그 요청의 실패를 남겨 보여 준다).
   */
   useEffect(() => {
-    if (pickedGroupId === null) return;
+    if (pickedGroupPartyId === null) return;
     const bundlesHash = hashKey(queryKeys.db.party.myBundles());
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== "updated") return;
@@ -880,28 +954,56 @@ export function TimetableRunDialog({
       const data = event.query.state.data as
         | readonly BundleOptionWire[]
         | undefined;
-      if (data === undefined) return;
-      if (findGroup(groupBundles(data), pickedGroupId) !== null) return;
-      setPickedGroupId(null);
+      if (!Array.isArray(data)) return;
+      if (data.some((bundle) => bundle.partyId === pickedGroupPartyId)) return;
+      setPickedGroupPartyId(null);
       setExcludedRoundIds(NO_EXCLUSIONS);
       setExcludedBossIds(NO_EXCLUSIONS);
       setExcludedPersonIds(NO_EXCLUSIONS);
     });
-  }, [pickedGroupId, queryClient]);
-  const groupRounds = pickedGroup?.bundles ?? EMPTY_BUNDLES;
-  /** 그룹 상세의 기준 판 — 보스 목록 순서 · 참여자 조회 · 얼굴 재료를 여기서 읽는다(그룹 열쇠상 어느 판이든 같다). */
-  const groupLead = groupRounds[0] ?? null;
+  }, [pickedGroupPartyId, queryClient]);
   /*
-    참여자 조회의 파티. 그룹이면 **첫 판의 파티**다 — 파티가 달라도 그룹은 같은 사람이므로(열쇠) 한 파티의
-    구성원 목록으로 체크를 받는다. 서버는 판마다 자기 파티 구성원과 다시 맞춰 보고, 어긋나면 그 판 이름을
-    붙여 400 을 준다(`createRunSequence` · `withPlanParticipants`).
+    ★ **사라진 묶음의 단건 선택도 지운다**(2026-12-10 — 위 파티 상세 구독과 같은 방식 · 같은 근거). 예전에는
+      `pickedBundleId` 가 남아, 보관된 묶음이 되살아나면(보관 해제) 목록을 보던 사람 앞에 단건 상세가 **저절로**
+      열리고 옛 제외 · 고친 분 · 고정 체크가 붙어 있었다.
+    ★ 외부 저장소 구독의 콜백에서 지운다 — effect 본문 setState 는 린트(`react-hooks/set-state-in-effect`)가 막는다.
+    ★ 파티 상세로 돌아갈 자리(`partyDetailReturn`)도 비운다. 사라진 묶음에서 "판 목록으로" 를 누를 수는 없고, 그 렌더
+      부터는 어차피 목록이 그려진다(`pickedBundle === null` · `pickedGroupPartyId === null`).
   */
-  const pickedPartyId = pickedBundle?.partyId ?? groupLead?.partyId ?? null;
+  useEffect(() => {
+    if (pickedBundleId === null) return;
+    const bundlesHash = hashKey(queryKeys.db.party.myBundles());
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      if (event.query.queryHash !== bundlesHash) return;
+      const data = event.query.state.data as
+        | readonly BundleOptionWire[]
+        | undefined;
+      if (!Array.isArray(data)) return;
+      if (data.some((bundle) => bundle.bundleId === pickedBundleId)) return;
+      setPickedBundleId(null);
+      setPartyDetailReturn(null);
+      setExcludedBossIds(NO_EXCLUSIONS);
+      setExcludedPersonIds(NO_EXCLUSIONS);
+      setDurationEdits(NO_DURATION_EDITS);
+      setFixed(false);
+    });
+  }, [pickedBundleId, queryClient]);
+  /** 파티 상세의 판들 — 원래 목록 순서(= 묶음 번호 순). 이 순서가 이어 잡히는 순서다. */
+  const groupRounds: readonly BundleOptionWire[] =
+    pickedGroup?.bundles ?? EMPTY_BUNDLES;
+  /*
+    참여자 조회의 파티 — 단건이면 그 묶음의 파티, 파티 상세면 그 파티. 한 파티의 판들은 구성원이 같으므로
+    (구성원은 파티가 소유한다) 파티 상세의 참여자 체크는 이 목록 하나를 판마다 공유한다. 서버는 판마다 계획
+    시점의 구성원과 다시 맞춰 보고, 어긋나면 그 판 이름을 붙여 400 을 준다(`createRunSequence` ·
+    `withPlanParticipants`).
+  */
+  const membersPartyId = pickedBundle?.partyId ?? pickedGroup?.partyId ?? null;
 
   const membersQuery = useQuery({
-    ...dbQueryOptions(queryKeys.db.party.members(pickedPartyId ?? "none")),
-    queryFn: () => fetchPartyMembers(pickedPartyId ?? ""),
-    enabled: open && pickedPartyId !== null,
+    ...dbQueryOptions(queryKeys.db.party.members(membersPartyId ?? "none")),
+    queryFn: () => fetchPartyMembers(membersPartyId ?? ""),
+    enabled: open && membersPartyId !== null,
   });
 
   /**
@@ -922,66 +1024,23 @@ export function TimetableRunDialog({
   const members = membersQuery.data ?? [];
 
   /*
-    ── 묶음 한 줄을 공용 컴포넌트가 읽는 모양으로 ──────────────────────────────
+    ── 파티 카드 — `/parties` 와 같은 카드 (2026-12-10) ─────────────────────────────
     ★ **`PartyOption` 을 그대로 쓴다**(형제를 만들지 않았다 — 근거는
-      `components/domain/party-option.tsx` 의 `subtitle` 머리말). 그릴 것이 글자 그대로
-      같고, 더해지는 것은 "어느 파티의 묶음인가" 한 줄뿐이다.
-    ★ **내 캐릭터는 서버가 푼 값**이다(묶음 지정 → 파티 기본값). 그래서 목록 단계에서도
-      `assigned` 가 **확정**이다 — 파티축 목록에서는 본캐 폴백과 지정을 가를 수 없어
-      `null`(모름)이 나왔는데(`resolveMyPartyOption` 머리말), 묶음 payload 는
-      `myCharacterAssigned` 를 직접 싣고 온다. 즉 2단계에서 그 모호함이 없어졌다.
-    ★ `mine.member` 는 **얼굴 재료**다. 묶음 payload 의 `members` 에서 캐릭터 이름이
-      같은 줄을 찾아 쓰고, 못 찾으면 이름만 담은 최소 brief 를 만든다 — 실루엣은
-      오류가 아니라 정상 상태다(§2.1.1).
+      `components/domain/party-option.tsx` 의 `subtitle` 머리말).
+    ★ 내 캐릭터 판정은 `/parties` 의 파티 띠(`party-bar.tsx`)와 **같은 함수**다 — `myPartyLens(characters)` +
+      `resolveMyPartyOption(members, lens, undefined)`. 보스는 묶음 합집합이다(서버 `Party.bosses` 가 아니다).
+      재료의 출처와 대체 카드는 `partyCardOf` 머리말.
+    ★ 새 조회가 없다 — `partiesQuery` · `charactersQuery` 는 이 창이 이미 들고 있던 쿼리다.
   */
-  /*
-    ★ 2026-12-10 — 카드는 `listEntries` 를 따른다. 그룹이 아닌 묶음은 아래 모양 그대로 한 장이고(예전과
-      글자 하나 다르지 않다), 그룹은 `groupOption` 한 장이다. 카드의 `partyId` 자리에는 묶음 id 또는
-      그룹 id(`group:` 접두사 — UUID 와 겹치지 않는다)가 들어가고, 누르면 `pickListEntry` 가 가른다.
-    ★ 내 캐릭터 재료(`mine`)는 `bundleMine` 하나가 만든다 — 위 ★ 의 판정이 그 함수 안에 있다.
-  */
-  const listOptions = useMemo<readonly PartyOptionData[]>(
-    () =>
-      listEntries.flatMap((entry): PartyOptionData[] => {
-        if (entry.kind === "group") {
-          const option = groupOption(entry.groupId, entry.bundles);
-          return option === null ? [] : [option];
-        }
-        const bundle = entry.bundle;
-        return [{
-          partyId: bundle.bundleId,
-          name: bundle.name,
-          /*
-            ── 판정 규칙 전부는 **`bundleSubtitle` 머리말**에 있다. 2026-10-19 에
-               **소속 파티**가 더해지고 "언제나 적던 파티 이름"이 "다를 때만" 으로
-               바뀌었다(같은 이름을 두 번 적던 28건이 한 줄로 줄었다).
-            ── **이름이 보스와 어긋났으면 실제 보스를 함께 적는다** (2026-10-17) ──
-            ★ ═════════════════════════════════════════════════════════════════
-              신고의 증상은 "틀렸다" 가 아니라 **"못 찾았다"** 였다
-              ═════════════════════════════════════════════════════════════════
-              파티원 신고: *"진듄더 세카데 4인을 익검4인으로 변경해서 일정
-              넣을려고하니까 보스일정에 안나옴요"*. 그 묶음은 목록에 **있었다** —
-              이름이 `진듄더 익세하카하적` 이라 `익검` 을 찾는 눈에 걸리지 않았을
-              뿐이다. 그래서 이 자리에서 필요한 것은 경고가 아니라 **알아볼 수
-              있게 하는 것**이고, 둘째 줄에 `보스 익검 4인` 을 덧붙이면 그 줄에서
-              답이 나온다.
-            ★ **주황 경고를 여기 두지 않는다.** 이 창에서는 묶음 이름을 고칠 수
-              없고(그 집은 `/parties` 의 묶음 편집이다), 고칠 수 없는 자리의 경고는
-              읽은 사람이 할 수 있는 일이 없다. 고치는 길은 묶음을 고른 뒤 아래
-              확인 단계가 한 줄로 말한다.
-            ★ 어긋나지 않았으면 **덧붙이지 않는다.** `은월 익검 2인(돌먹)` 처럼
-              사람이 정보를 덧붙인 이름은 거짓이 아니므로 줄이 늘 이유가 없다
-              (판정 근거는 `findStaleBossMentions` 머리말).
-          */
-          subtitle: bundleSubtitle(bundle),
-          memberCount: bundle.memberCount,
-          members: bundle.members,
-          bosses: bossBriefsOf(bundle),
-          mine: bundleMine(bundle),
-        }];
-      }),
-    [listEntries],
-  );
+  const lens = useMemo(() => myPartyLens(characters), [characters]);
+  const listOptions = useMemo<readonly PartyOptionData[]>(() => {
+    const partyById = new Map(
+      parties.map((party) => [party.partyId, party] as const),
+    );
+    return partyGroups.map((group) =>
+      partyCardOf(group, partyById.get(group.partyId), lens),
+    );
+  }, [partyGroups, parties, lens]);
 
   /*
     ── **실제로 등록될 것** ────────────────────────────────────────────────────
@@ -1055,7 +1114,7 @@ export function TimetableRunDialog({
       },
     ) => registerPartyRunBundle(input),
     /*
-      ★ 무효화는 **onSettled** 다(2026-12-10 2라운드 — 그룹 등록과 같은 규칙). 보스마다 따로
+      ★ 무효화는 **onSettled** 다(2026-12-10 2라운드 — 파티 상세 등록과 같은 규칙). 보스마다 따로
         INSERT 하므로 실패해도 앞 런은 남을 수 있고, 수 23:40 에 보스 둘이면 뒤 런은 W+1 이다.
         주차는 `settledWeekKeys` 가 정한다(시작 주 + 응답 런들의 주 · 실패면 시작 주 + 다음 주).
       ★ 주차의 기준은 **요청에 실린 값**(`input.scheduledAt`)이다. 누른 칸(prop)이 아니다 —
@@ -1257,47 +1316,100 @@ export function TimetableRunDialog({
   });
 
   /*
-    ── 그룹 상세 — **실제로 등록될 것** (2026-12-10) ──────────────────────────────────
+    ── 파티 상세 — **실제로 등록될 것** (2026-12-10) ──────────────────────────────────
     단건의 `goingBosses` · `goingMembers` 와 같은 규칙이다: 화면이 그리는 값과 보내는 값이 **같은 변수**다.
-    ★ 판 = 그룹의 판 중 빼지 않은 것, **원래 목록 순서** — 그 순서가 이어 잡히는 순서다.
-    ★ 보스 = 기준 판(`groupLead`)의 보스 중 빼지 않은 것. 판마다 실제 순서는 **그 묶음의 순서**다(서버
-      `run-sequence.ts` 가 묶음 순서로 거른다). 그룹 열쇠가 같은 보스 집합이라 어느 판에나 다 있다.
-    ★ 참여자 = 위 `goingMembers`(기준 판 파티의 구성원 조회 − 뺀 사람). 단건과 같은 목록 · 같은 제외 집합이다.
+    ★ 판 = 그 파티의 판(활성 묶음), **원래 목록 순서** — 그 순서가 이어 잡히는 순서다.
+    ★ 보스 체크 목록 = 그 판들의 보스 **합집합**(`partyBossUnion` — `/parties` 카드의 "보스 N" 과 같은 규칙).
+      판마다 실제로 잡힐 보스 = **그 판 보스 ∩ 켜진 보스**, 그 묶음의 순서(`RoundPlan.bosses`). 그래서 보스
+      하나를 끄면 그 보스를 가진 **모든 판에서** 빠지고, 켜진 보스가 하나도 남지 않은 판은 건너뛴다(보내지
+      않는다).
+    ★ 참여자 = 위 `goingMembers`(그 파티의 구성원 조회 − 뺀 사람). 한 파티의 판들은 구성원이 같아 공유한다.
   */
-  const goingRounds = groupRounds.filter(
-    (round) => !excludedRoundIds.has(round.bundleId),
+  /*
+    손 memo 를 두지 않는다 — 판 열 개 남짓 × 보스 수십 개의 합이라 매 렌더 다시 세도 싸다. `useMemo` 로 감싸면
+    린트 `react-hooks/preserve-manual-memoization` 이 "기존 memo 를 보존할 수 없다" 로 막는다(실측: error — 의존값이
+    렌더마다 새로 만들어지는 `groupRounds` 다). 이 프로젝트에는 React Compiler 가 켜져 있지 않다(`next.config.ts`
+    에 `reactCompiler` 가 없다) — 그 린트 규칙만 컴파일러와 같은 판정을 한다.
+  */
+  const groupBosses = partyBossUnion(groupRounds);
+  /*
+    ★ **판들의 보스 합집합이 0개**(M2) — 활성 묶음이 전부 보스 0개다. 이 파티로는 잡을 수 없고, 할 일은 `/parties`
+      에서 보스를 담는 것뿐이다. 단건 상세의 같은 상태와 같은 `EmptyState` 를 보이고, 빈 보스 목록 · "끈 보스는…"
+      안내 · footer 의 빨간 이유는 그리지 않는다(체크를 바꿔 고칠 수 있는 상태가 아니다).
+  */
+  const groupHasNoBosses = groupBosses.length === 0;
+  const roundPlans: readonly RoundPlan[] = groupRounds.map((round) => ({
+    bundle: round,
+    checked: !excludedRoundIds.has(round.bundleId),
+    bosses: round.bosses.filter(
+      (boss) => !excludedBossIds.has(boss.bossDifficultyId),
+    ),
+    droppedBosses: round.bosses.filter((boss) =>
+      excludedBossIds.has(boss.bossDifficultyId),
+    ),
+  }));
+  const checkedRoundCount = roundPlans.filter((plan) => plan.checked).length;
+  /** **보낼 판** — 체크했고 잡힐 보스가 하나 이상인 판. 전송 본문 · 예상 시각 · 건수가 이 목록 하나를 읽는다. */
+  const sendPlans = roundPlans.filter(
+    (plan) => plan.checked && plan.bosses.length > 0,
   );
-  const groupBosses = groupLead?.bosses ?? EMPTY_BUNDLE_BOSSES;
-  const goingGroupBosses = groupBosses.filter(
+  /** 체크했지만 잡힐 보스가 없어 건너뛰는 판 수 — 판 목록 머리가 말한다. */
+  const skippedRoundCount = checkedRoundCount - sendPlans.length;
+  /**
+   * `갈 보스 N/M` 의 N — **보낼 판에 실제로 들어가는 서로 다른 보스 수**(L3). 켜져 있어도 체크한 판 어디에도
+   * 없는 보스는 잡히지 않으므로 세지 않는다. M 은 합집합 크기(`groupBosses.length`)다.
+   */
+  const goingGroupBossCount = new Set(
+    sendPlans.flatMap((plan) => plan.bosses.map((boss) => boss.bossDifficultyId)),
+  ).size;
+  /** 보스 체크에서 켜 둔 보스 수(판 체크와 무관) — 꺼진 이유 한 줄이 "보스를 다 껐다" 와 "체크한 판에 없다" 를 가른다. */
+  const enabledGroupBossCount = groupBosses.filter(
     (entry) => !excludedBossIds.has(entry.bossDifficultyId),
+  ).length;
+  /**
+   * 파티 상세로 잡히는 일정 수 = Σ(보낼 판의 잡힐 보스 수)(보스 하나 = 런 하나). 판마다 보스 수가 달라
+   * `판 × 보스` 로 세지 않는다. 버튼과 성공 토스트가 같은 수를 말한다.
+   */
+  const groupRunCount = sendPlans.reduce(
+    (sum, plan) => sum + plan.bosses.length,
+    0,
   );
-  /** 그룹으로 잡히는 일정 수 = 판 × 보스(보스 하나 = 런 하나). 버튼과 성공 토스트가 같은 수를 말한다. */
-  const groupRunCount = goingRounds.length * goingGroupBosses.length;
-  /** 참여자 목록(기준 판 파티의 구성원 조회)이 왔는가. 오기 전에는 보낼 사람도, 예상 시각도 없다. */
+  /**
+   * 보스마다 **체크한 판 중** 몇 판에 들어 있나(L3) — 보스 체크 줄 끝의 `N판` 이 "끄면 몇 판에서 빠지나 · 켜면 몇
+   * 판에 들어가나" 를 말하는 재료. 체크를 끈 판은 어차피 보내지 않으므로 세지 않는다. 0 이면(지도에 없으면) 그 줄은
+   * `체크한 판에 없음` 이고 위 N 에서도 빠진다. 판 자신의 보스(`round.bosses`)로 센다 — 보스를 꺼도 수는 그대로다.
+   */
+  const roundCountByBossId = new Map<string, number>();
+  for (const plan of roundPlans) {
+    if (!plan.checked) continue;
+    for (const boss of plan.bundle.bosses) {
+      roundCountByBossId.set(
+        boss.bossDifficultyId,
+        (roundCountByBossId.get(boss.bossDifficultyId) ?? 0) + 1,
+      );
+    }
+  }
+  /** 참여자 목록(그 파티의 구성원 조회)이 왔는가. 오기 전에는 보낼 사람도, 예상 시각도 없다. */
   const groupMembersLoaded = membersQuery.data !== undefined;
   /*
-    ★ **보내는 값 = 그리는 값**(2026-12-10 2라운드). 아래 두 목록이 전송 본문(`submitGroup`)과 예상 시각
-      (`previewSequence`) · 1/n 문장이 읽는 **유일한 변수**다. 예전에는 예상이 묶음 payload 의 구성원을,
-      전송이 구성원 조회를 읽어 두 벌이었다.
-    ★ 보스 순서는 기준 판의 것이지만 서버는 판마다 **그 묶음의 순서**로 거른다(`run-sequence.ts`).
+    ★ **보내는 값 = 그리는 값**(2026-12-10 2라운드). `sendPlans` 와 아래 사람 목록이 전송 본문(`submitGroup`)과
+      예상 시각(`previewSequence`) · 1/n 문장이 읽는 **유일한 변수**다.
   */
-  const groupBossIds = goingGroupBosses.map((entry) => entry.bossDifficultyId);
   const groupPersonIds = goingMembers.map((member) => member.personId);
   /*
-    예상 구간. 구성원 조회가 오기 전이거나 보스 · 사람을 다 끄면 그리지 않는다 — 판 줄의 시각 자리는 `—` 이고,
-    왜인지는 footer 한 줄(불러오는 중 · 이유)이 말한다.
+    예상 구간. 구성원 조회가 오기 전이거나 보낼 판 · 사람이 없으면 그리지 않는다 — 판 줄의 시각 자리는 `—`
+    이고, 왜인지는 footer 한 줄(불러오는 중 · 이유)이 말한다.
   */
   const groupPreview =
     editedStartsAt === null ||
-    groupLead === null ||
+    pickedGroup === null ||
     !groupMembersLoaded ||
-    groupBossIds.length === 0 ||
+    sendPlans.length === 0 ||
     groupPersonIds.length === 0
       ? []
       : previewSequence(
           editedStartsAt,
-          goingRounds,
-          new Set(groupBossIds),
+          sendPlans,
           groupPersonIds,
           characters,
           viewerPersonId,
@@ -1307,33 +1419,32 @@ export function TimetableRunDialog({
   );
 
   /*
-    ── 그룹 상세의 등록 — 체크한 판들을 이어서 (`POST /api/schedule/runs/sequence`) ─────────────
-    ★ 보스 · 참여자를 **언제나 명시해서** 보낸다(2026-12-10 2라운드 — 단건과 같다). 생략하면 서버가 판마다
-      계획 시점의 "전부 · 전원" 으로 잡아, 캐시가 낡은 동안 더해진 사람 · 보스가 화면이 말한 "N명 · N건" 밖에서
-      잡힌다(`entry_party_size` 까지 틀린다). 명시하면 잡히는 것은 화면이 말한 것이고, 그사이 빠진 것은 서버의
-      ⊆ 검사가 그 판 이름을 붙인 400 으로 알린다.
+    ── 파티 상세의 등록 — 체크한 판들을 이어서 (`POST /api/schedule/runs/sequence`) ─────────────
+    ★ 판마다 보스를, 참여자를 **언제나 명시해서** 보낸다(2026-12-10 2라운드 — 단건과 같다). 생략하면 서버가
+      판마다 계획 시점의 "전부 · 전원" 으로 잡아, 캐시가 낡은 동안 더해진 사람 · 보스가 화면이 말한
+      "N명 · N건" 밖에서 잡힌다(`entry_party_size` 까지 틀린다). 명시하면 잡히는 것은 화면이 말한 것이고,
+      그사이 빠진 것은 서버의 ⊆ 검사가 그 판 이름을 붙인 400 으로 알린다.
   */
   const createSequence = useMutation({
     mutationFn: (input: {
       readonly scheduledAt: Date;
-      readonly bundleIds: readonly string[];
-      readonly bossDifficultyIds: readonly string[];
+      /** 판마다 (묶음, 그 판에서 잡을 보스). 배열 순서 = 잡히는 순서. */
+      readonly rounds: readonly RunSequenceRound[];
       readonly participantPersonIds: readonly string[];
       /**
-       * 보내지 않는다 — 무효화할 파티(응답이 없는 실패에서도 알 수 있게 들고 간다). 체크한 판들의 파티 +
-       * **기준 판의 파티**(참여자 체크 목록이 그 파티의 구성원 조회다 — 기준 판을 껐어도 그 목록은 낡는다).
+       * 보내지 않는다 — 무효화할 파티(응답이 없는 실패에서도 알 수 있게 들고 간다). 판들은 모두 이 파티의
+       * 것이고, 참여자 체크 목록도 이 파티의 구성원 조회다.
        */
-      readonly partyIds: readonly string[];
+      readonly partyId: string;
       /**
-       * 보내지 않는다 — 토스트 요약 재료(그룹 제목). 콜백이 렌더 클로저의 `groupLead` 를 읽으면 결과가 올 때
-       * **그때 보고 있는** 그룹(또는 닫힌 창의 마지막 값)을 적는다. 보낸 순간의 이름을 변수에 실어 그것만 읽는다.
+       * 보내지 않는다 — 토스트 요약 재료(파티 이름). 콜백이 렌더 클로저의 `pickedGroup` 을 읽으면 결과가 올 때
+       * **그때 보고 있는** 파티(또는 닫힌 창의 마지막 값)를 적는다. 보낸 순간의 이름을 변수에 실어 그것만 읽는다.
        */
       readonly summaryName: string;
     }) =>
       registerPartyRunSequence({
         scheduledAt: input.scheduledAt,
-        bundleIds: input.bundleIds,
-        bossDifficultyIds: input.bossDifficultyIds,
+        rounds: input.rounds,
         participantPersonIds: input.participantPersonIds,
       }),
     /*
@@ -1344,18 +1455,18 @@ export function TimetableRunDialog({
       ★ 키를 하나씩 적는다. `runs.list` · `runs.timetable` · `party.mine` 은 서로의 접두사가 아니다
         (§2.4 경고). `party.bundles` 는 `/parties` 묶음 카드의 "잡힌 일정 N건"(`runCount`)이 낡지
         않게 — 단건 경로도 같은 키를 날린다.
-      ★ **`myBundles()` · 판 파티들의 `party.members(id)` 도 날린다**(2026-12-10 3라운드). 서버가 "목록을 새로
+      ★ **`myBundles()` · 그 파티의 `party.members(id)` 도 날린다**(2026-12-10 3라운드). 서버가 "목록을 새로
         불러와 주세요" 로 거절하는 두 경우(고른 사람이 지금 구성원이 아님 · 고른 보스가 그 판에 없음)는 이 창이
         들고 있는 두 목록이 낡았다는 뜻인데, 창을 연 채로는 재조회가 일어나지 않아 같은 400 이 되풀이됐다.
-        날리면 ① 그룹 열쇠(사람 · 보스 집합)가 바뀐 경우 구독(`pickedGroupId` effect)이 상세를 닫고 갱신된 카드를
-        보여 주고, ② 안 바뀐 경우 갱신된 구성원으로 체크 목록이 다시 그려져 그대로 다시 잡을 수 있다.
+        날리면 ① 그 파티의 판이 모두 사라졌으면 구독(`pickedGroupPartyId` effect)이 상세를 닫고 갱신된 목록을
+        보여 주고, ② 아니면 갱신된 판 · 보스 · 구성원으로 체크 목록이 다시 그려져 그대로 다시 잡을 수 있다.
         성공이어도 날린다 — 단건 `createRun.onSettled` 가 `myBundles` 를 언제나 날리는 것과 맞춘다.
       ⚠️ 소요 시간을 보내지 않으므로 묶음 분은 바뀌지 않는다 — `party.bosses` 는 날리지 않는다(단건 경로는
          편집한 분을 저장하기 때문에 날린다).
     */
     onSettled: (registered, _error, input) => {
       const partyIds = new Set<string>([
-        ...input.partyIds,
+        input.partyId,
         ...(registered?.bundles.map((bundle) => bundle.partyId) ?? []),
       ]);
       for (const weekKey of settledWeekKeys(
@@ -1383,7 +1494,7 @@ export function TimetableRunDialog({
           queryKey: queryKeys.db.party.members(partyId),
         });
       }
-      // 위 ★ — 이 창이 읽는 목록. 그룹 열쇠가 바뀌었으면 구독이 상세를 닫고 새 카드가 그려진다.
+      // 위 ★ — 이 창이 읽는 목록. 그 파티의 판이 모두 사라졌으면 구독이 상세를 닫는다.
       void queryClient.invalidateQueries({
         queryKey: queryKeys.db.party.myBundles(),
       });
@@ -1403,9 +1514,9 @@ export function TimetableRunDialog({
     /*
       창을 닫고 **서버가 돌려준** 구간으로 말한다 — 화면의 예상이 아니다(`previewSequence` ⚠️).
       ★ 이미 닫힌 창이면 닫지 않는다(`aliveRef`). 토스트는 그대로다.
-      ★ 이름은 **보낸 순간의 그룹 제목**(`input.summaryName`)이다 — 단건의 `summaryNames` 와 같은 규칙.
+      ★ 이름은 **보낸 순간의 파티 이름**(`input.summaryName`)이다 — 단건의 `summaryNames` 와 같은 규칙.
       ★ 판별 시각을 `detail` 에 늘어놓지 않는다 — `detail` 은 12px 고정폭 · `break-all` 이라 한글
-        이름이 글자 중간에서 끊긴다. 그룹 제목 · 판 수 · 전체 구간 한 문장(14px)이면 충분하고,
+        이름이 글자 중간에서 끊긴다. 파티 이름 · 판 수 · 전체 구간 한 문장(14px)이면 충분하고,
         판별 시각은 방금 갱신된 시간표가 보여 준다.
     */
     onSuccess: (registered, input) => {
@@ -1426,7 +1537,7 @@ export function TimetableRunDialog({
 
   /*
     ── 다른 일을 시작하면 지난 실패를 지운다 (2026-12-10 2라운드) ─────────────────────
-    ★ 창 안 오류는 **다른 일을 시작하기 전까지만** 유효하다 — 시각 · 요일을 바꾸거나, 묶음 · 그룹을
+    ★ 창 안 오류는 **다른 일을 시작하기 전까지만** 유효하다 — 시각 · 요일을 바꾸거나, 묶음 · 파티를
       고르거나, 판 · 보스 · 참여자 체크를 바꾸면 그 문장은 더 이상 지금 화면의 이야기가 아니다
       (A 의 409 가 B 아래 남는 일).
     ★ 오류 상태일 때만 지운다. 쓰는 중에는 입력이 잠겨 있어 여기 올 일이 없고, 성공 상태를 지울
@@ -1439,12 +1550,17 @@ export function TimetableRunDialog({
     if (createSequence.isError) createSequence.reset();
   };
 
-  /** 단독 카드를 고르거나(`id`) 목록으로 돌아간다(`null`). 그룹 선택도 함께 비운다. */
+  /**
+   * 묶음 하나로 단건 상세를 열거나(`id`) 목록으로 돌아간다(`null`). 파티 상세 선택도, 파티 상세로 돌아갈 자리
+   * (`partyDetailReturn`)도 함께 비운다 — 목록에서 바로 연 단건의 뒤로는 목록이다. 파티 상세에서 여는 길은
+   * `openSingleFromGroup` 이 이 함수를 부른 **뒤에** 돌아갈 자리를 심는다.
+   */
   const pickBundle = (bundleId: string | null) => {
     clearRunError();
     clearSequenceError();
     setPickedBundleId(bundleId);
-    setPickedGroupId(null);
+    setPickedGroupPartyId(null);
+    setPartyDetailReturn(null);
     setExcludedRoundIds(NO_EXCLUSIONS);
     setExcludedBossIds(NO_EXCLUSIONS);
     setExcludedPersonIds(NO_EXCLUSIONS);
@@ -1453,16 +1569,74 @@ export function TimetableRunDialog({
   };
 
   /**
-   * 그룹 카드를 고른다 — 판 · 보스 · 참여자가 **전부 체크된 채**(제외 집합을 비운다) 상세가 열린다.
-   * ★ 예외: **이미 고정팟인 판은 빼 둔 채** 연다(2026-12-10 2라운드). 매주 자동으로 잡히는 판을 또 잡으면 같은
-   *   주에 두 벌이다. 판 줄이 `이미 고정팟 · …` 으로 이유를 말하고, 사용자가 켜면 켜진 채다(여기서 한 번만 심는다).
+   * 파티 상세의 판 줄 `이 판만 따로 →` (L4). 단건 상세를 열기 전에 **지금 파티 상세의 체크를 저장**해 두고
+   * (`PartyDetailReturn`), 단건의 뒤로 버튼(`backFromSingle`)이 그것으로 파티 상세를 되살린다.
    */
-  const pickGroup = (groupId: string) => {
+  const openSingleFromGroup = (bundleId: string) => {
+    if (pickedGroup === null) {
+      pickBundle(bundleId);
+      return;
+    }
+    const saved: PartyDetailReturn = {
+      partyId: pickedGroup.partyId,
+      partyName:
+        listOptions.find((option) => option.partyId === pickedGroup.partyId)
+          ?.name ?? pickedGroup.bundles[0].partyName,
+      excludedRoundIds,
+      excludedBossIds,
+      excludedPersonIds,
+    };
+    pickBundle(bundleId);
+    setPartyDetailReturn(saved);
+  };
+
+  /**
+   * 단건 상세의 뒤로(L4). 파티 상세에서 왔고 **그 파티가 아직 목록에 있으면** 파티 상세로, 저장한 판 · 보스 · 사람
+   * 제외 집합 그대로 돌아간다. 그사이 그 파티의 판이 모두 사라졌거나 목록에서 바로 연 단건이면 목록이다.
+   * ★ 단건에서 고친 분 · 고정 체크는 버린다 — 파티 상세에는 그 칸이 없고(판마다 캐릭터가 달라 분이 다르다),
+   *   들고 가면 다시 단건을 열었을 때 아까의 값이 조용히 붙는다.
+   */
+  const backFromSingle = () => {
+    const saved = partyDetailReturn;
+    if (saved === null || findPartyGroup(partyGroups, saved.partyId) === null) {
+      pickBundle(null);
+      return;
+    }
     clearRunError();
     clearSequenceError();
     setPickedBundleId(null);
-    setPickedGroupId(groupId);
-    const fixedRoundIds = (findGroup(listEntries, groupId)?.bundles ?? [])
+    setPartyDetailReturn(null);
+    setPickedGroupPartyId(saved.partyId);
+    setExcludedRoundIds(saved.excludedRoundIds);
+    setExcludedBossIds(saved.excludedBossIds);
+    setExcludedPersonIds(saved.excludedPersonIds);
+    setDurationEdits(NO_DURATION_EDITS);
+    setFixed(false);
+  };
+  /**
+   * 단건 뒤로 버튼이 **어디로 가는지** 글자로 말한다(L4) — `← 라온 판 목록` 또는 `다른 파티`(목록). 판정은
+   * `backFromSingle` 과 같다(그 파티가 지금 목록에 있는가). 이름은 지금 카드의 이름이 먼저이고, 없으면 떠난 순간의 값.
+   */
+  const backFromSingleParty =
+    partyDetailReturn === null ||
+    findPartyGroup(partyGroups, partyDetailReturn.partyId) === null
+      ? null
+      : (listOptions.find(
+          (option) => option.partyId === partyDetailReturn.partyId,
+        )?.name ?? partyDetailReturn.partyName);
+
+  /**
+   * 파티 상세를 연다 — 판 · 보스 · 참여자가 **전부 체크된 채**(제외 집합을 비운다).
+   * ★ 예외: **이미 고정팟인 판은 빼 둔 채** 연다(2026-12-10 2라운드). 매주 자동으로 잡히는 판을 또 잡으면 같은
+   *   주에 두 벌이다. 판 줄이 `이미 고정팟 · …` 으로 이유를 말하고, 사용자가 켜면 켜진 채다(여기서 한 번만 심는다).
+   */
+  const pickPartyGroup = (group: PartyBundleGroup) => {
+    clearRunError();
+    clearSequenceError();
+    setPickedBundleId(null);
+    setPartyDetailReturn(null);
+    setPickedGroupPartyId(group.partyId);
+    const fixedRoundIds = group.bundles
       .filter((round) => round.fixedSlot !== null)
       .map((round) => round.bundleId);
     setExcludedRoundIds(
@@ -1474,10 +1648,17 @@ export function TimetableRunDialog({
     setFixed(false);
   };
 
-  /** 목록 카드를 눌렀다 — 카드의 id 가 그룹 id 면 그룹 상세, 아니면 묶음 id 라 단건 상세. */
-  const pickListEntry = (id: string) => {
-    if (findGroup(listEntries, id) !== null) pickGroup(id);
-    else pickBundle(id);
+  /**
+   * 파티 카드를 눌렀다(카드의 id = 실제 partyId).
+   * ★ 활성 묶음이 **1개**면 그 묶음의 **단건 상세**를 그대로 연다 — 고정팟 토글 · 보스별 소요 시간 수정 등
+   *   단건 기능을 잃지 않는다(판이 하나뿐인 파티에 판 체크 목록은 고를 것이 없는 한 단계다).
+   * ★ **2개 이상**이면 파티 상세다.
+   */
+  const pickListEntry = (partyId: string) => {
+    const group = findPartyGroup(partyGroups, partyId);
+    if (group === null) return;
+    if (group.bundles.length === 1) pickBundle(group.bundles[0].bundleId);
+    else pickPartyGroup(group);
   };
 
   if (!open) return null;
@@ -1519,20 +1700,22 @@ export function TimetableRunDialog({
     viewerPersonId !== null && charactersQuery.isPending;
 
   /*
-    ── 그룹 상세 — 누를 수 있는가 · 못 누르면 왜인가 ────────────────────────────────
-    ★ 판 · 보스 · 참여자 중 하나라도 0 이면 못 누른다(단건과 같은 규칙 — 발주 2026-10-06 §3). 서버도
-      400 으로 막지만, 버튼을 눌러 왕복을 돌고 나서야 듣는 말과 누르기 전에 화면이 하는 말은 다르다.
-    ★ 참여자 목록(기준 판 파티의 구성원 조회)이 와야 누른다 — 단건과 같다. 보낼 사람 목록
-      (`groupPersonIds`)이 그 조회에서 나온다.
+    ── 파티 상세 — 누를 수 있는가 · 못 누르면 왜인가 ────────────────────────────────
+    ★ 체크한 판이 0 · 보낼 판(잡힐 보스가 남은 판)이 0 · 참여자가 0 이면 못 누른다(단건과 같은 규칙 — 발주
+      2026-10-06 §3). 서버도 400 으로 막지만, 버튼을 눌러 왕복을 돌고 나서야 듣는 말과 누르기 전에 화면이
+      하는 말은 다르다.
+    ★ 판 수 상한은 **보낼 판**으로 센다 — 건너뛰는 판은 서버에 가지 않는다.
+    ★ 참여자 목록(그 파티의 구성원 조회)이 와야 누른다 — 단건과 같다. 보낼 사람 목록(`groupPersonIds`)이 그
+      조회에서 나온다.
     ★ 캐릭터 목록이 와야 누른다. 서버가 판마다 캐릭터를 직접 정하지만(보내지 않는다), 미리보기의 내 몫
       배율이 그 목록에서 나오고, 목록이 비었으면 서버가 어차피 400 으로 거절한다(본문 경고가 먼저 말한다).
   */
   const canSubmitGroup =
-    groupLead !== null &&
+    pickedGroup !== null &&
     editedStartsAt !== null &&
-    goingRounds.length >= RUN_SEQUENCE_MIN_BUNDLES &&
-    goingRounds.length <= RUN_SEQUENCE_MAX_BUNDLES &&
-    goingGroupBosses.length > 0 &&
+    checkedRoundCount > 0 &&
+    sendPlans.length >= RUN_SEQUENCE_MIN_BUNDLES &&
+    sendPlans.length <= RUN_SEQUENCE_MAX_BUNDLES &&
     groupMembersLoaded &&
     goingMembers.length > 0 &&
     charactersLoaded &&
@@ -1542,52 +1725,70 @@ export function TimetableRunDialog({
    * 버튼이 꺼진 **이유** 한 줄(footer, 버튼 바로 위). 고르는 사람이 고칠 수 있는 것만 말한다 — 시각 형식은
    * 그 칸 아래가, 목록 실패 · 캐릭터 없음은 본문의 자기 자리가 말한다(같은 문장을 두 번 쓰지 않는다).
    */
+  /*
+    ★ 보스가 아예 없는 파티(M2 — `groupHasNoBosses`)는 이유를 내지 않는다. 체크로 고칠 수 없는 상태라 본문의
+      `EmptyState` 가 할 일(파티 관리)을 말하고, 여기서 빨간 "갈 보스를 체크해 주세요" 를 내면 체크할 보스가 없는데
+      체크하라는 거짓말이 된다.
+  */
   const groupBlockReason: string | null =
-    groupLead === null
+    pickedGroup === null || groupHasNoBosses
       ? null
-      : goingRounds.length === 0
+      : checkedRoundCount === 0
         ? "잡을 판을 하나 이상 체크해 주세요."
-        : goingRounds.length > RUN_SEQUENCE_MAX_BUNDLES
-          ? `한 번에 ${String(RUN_SEQUENCE_MAX_BUNDLES)}판까지 잡을 수 있습니다. ${String(goingRounds.length - RUN_SEQUENCE_MAX_BUNDLES)}판을 빼 주세요.`
-          : goingGroupBosses.length === 0
-            ? "갈 보스를 하나 이상 체크해 주세요. 하나도 없으면 잡을 일정이 없습니다."
-            : groupMembersLoaded && goingMembers.length === 0
-              ? "갈 파티원을 한 명 이상 체크해 주세요. 아무도 안 가면 결정석을 나눌 사람이 없습니다."
-              : null;
+        : enabledGroupBossCount === 0
+          ? "갈 보스를 하나 이상 체크해 주세요. 하나도 없으면 잡을 일정이 없습니다."
+          : sendPlans.length === 0
+            ? "체크한 판에 남은 보스가 없어 잡을 일정이 없습니다. 보스를 다시 켜거나 다른 판을 체크해 주세요."
+            : sendPlans.length > RUN_SEQUENCE_MAX_BUNDLES
+              ? `한 번에 ${String(RUN_SEQUENCE_MAX_BUNDLES)}판까지 잡을 수 있습니다. ${String(sendPlans.length - RUN_SEQUENCE_MAX_BUNDLES)}판을 빼 주세요.`
+              : groupMembersLoaded && goingMembers.length === 0
+                ? "갈 파티원을 한 명 이상 체크해 주세요. 아무도 안 가면 결정석을 나눌 사람이 없습니다."
+                : null;
   /** 아직 오는 중이라 꺼져 있다 — 이유 없이 꺼진 버튼으로 두지 않는다. */
   const groupWaitingText: string | null =
-    groupLead === null
+    pickedGroup === null
       ? null
       : membersQuery.isPending
         ? "참여자 목록을 불러오는 중…"
         : charactersLoading
           ? "캐릭터 목록을 불러오는 중…"
           : null;
+  /**
+   * 파티 상세 머리의 **파티 카드** — 목록에서 누른 바로 그 카드의 재료다(`partyCardOf`). 같은 `partyGroups` 에서
+   * 나오므로 목록에 없을 수는 없지만, 타입상 빠지면 묶음 대체 카드로 접는다(같은 함수 — 두 벌을 만들지 않는다).
+   */
+  const groupCard: PartyOptionData | null =
+    pickedGroup === null
+      ? null
+      : (listOptions.find((option) => option.partyId === pickedGroup.partyId) ??
+        partyCardOf(pickedGroup, undefined, lens));
 
   /*
     ★ 겹침은 여기서도 막지 않는다(아래 단건 `submit` 머리말과 같은 근거 — 경계는 서버다). 판 하나가 409 면
       서버가 그 판 이름을 붙여 거절하고, 계획 단계라면 아무 판도 잡히지 않는다(`createRunSequence`).
   */
   const submitGroup = () => {
-    if (!canSubmitGroup || editedStartsAt === null || groupLead === null) return;
+    if (!canSubmitGroup || editedStartsAt === null || pickedGroup === null) {
+      return;
+    }
     createSequence.mutate({
       scheduledAt: editedStartsAt,
-      bundleIds: goingRounds.map((round) => round.bundleId),
-      // 언제나 명시한다 — 위 `createSequence` 머리말 ★. 예상 시각이 읽은 그 변수 그대로다.
-      bossDifficultyIds: groupBossIds,
+      /*
+        ★ 판마다 **그 판에서 잡힐 보스**(그 판 보스 ∩ 켜진 보스)를 언제나 명시한다 — 위 `createSequence` 머리말 ★.
+          건너뛰는 판(잡힐 보스 0)은 싣지 않는다. 예상 시각 · 건수가 읽은 그 변수(`sendPlans`) 그대로다.
+      */
+      rounds: sendPlans.map((plan) => ({
+        bundleId: plan.bundle.bundleId,
+        bossDifficultyIds: plan.bosses.map((boss) => boss.bossDifficultyId),
+      })),
       /*
         ★ 1/n 의 분모는 **체크한 인원**이다(단건 `submit` 의 `entryPartySize` 머리말). 서버가 판마다
           `구성원 ∩ 이 목록` 의 수를 `entryPartySize` 로 쓴다(`withPlanParticipants`) — 이 목록에 지금
           구성원이 아닌 사람이 있으면 그 판 이름으로 400 이다.
       */
       participantPersonIds: groupPersonIds,
-      partyIds: [
-        ...new Set([
-          groupLead.partyId,
-          ...goingRounds.map((round) => round.partyId),
-        ]),
-      ],
-      summaryName: groupLead.autoName,
+      partyId: pickedGroup.partyId,
+      summaryName: groupCard?.name ?? pickedGroup.bundles[0].partyName,
     });
   };
 
@@ -1741,7 +1942,7 @@ export function TimetableRunDialog({
         ? "다음 주 일정"
         : "다른 주 일정";
 
-  /** 그룹의 전체 구간(예상). 체크한 판이 없거나 시각 형식이 틀리면 `null`. */
+  /** 파티 상세의 전체 구간(예상). 보낼 판이 없거나 시각 형식이 틀리면 `null`. */
   const groupFirst = groupPreview[0] ?? null;
   const groupLast = groupPreview[groupPreview.length - 1] ?? null;
   // 주 경계 문장 — 단건 확인 단계와 **같은 함수**(`startsCrossWeek`, 보스 시작 시각 기준)다.
@@ -1773,9 +1974,9 @@ export function TimetableRunDialog({
           설명만 옛 시각으로 남는다.
       */
       footer={
-        groupLead !== null ? (
+        pickedGroup !== null ? (
           /*
-            ── 그룹 상세 — 실패 · 꺼진 이유 · 버튼 (2026-12-10) ───────────────────────
+            ── 파티 상세 — 실패 · 꺼진 이유 · 버튼 (2026-12-10) ───────────────────────
             ★ 실패와 이유가 **버튼 바로 위**다(단건과 같은 자리). 본문은 판 · 보스 · 참여자 목록으로 길어
               스크롤되므로, 거기 두면 버튼을 누른 사람 눈에 실패가 안 보일 수 있다.
           */
@@ -1807,20 +2008,23 @@ export function TimetableRunDialog({
               </div>
             )}
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {/* 쓰는 중에는 못 누른다 — 단건 "다른 묶음" 과 같은 근거(그 요청의 실패가 창 어디에도 안 보이게 된다). */}
+              {/*
+                쓰는 중에는 못 누른다 — 단건 "다른 파티" 와 같은 근거(그 요청의 실패가 창 어디에도 안 보이게 된다).
+                ★ 이름이 `다른 묶음` 에서 `다른 파티` 로 바뀌었다(2026-12-10) — 돌아가는 목록이 파티 카드다.
+              */}
               <Button
                 variant="ghost"
                 disabled={busy}
                 onClick={() => pickBundle(null)}
               >
-                다른 묶음
+                다른 파티
               </Button>
               <Button onClick={submitGroup} disabled={!canSubmitGroup}>
                 <CalendarPlus aria-hidden size={16} />
                 {/*
-                  ★ 버튼이 **몇 건이 잡히는지** 말한다 — 체크한 판 × 체크한 보스. 성공 토스트("일정 N건을
-                    잡았습니다")와 같은 수이고, 체크를 끄면 바로 줄어든다. 0 건이면 숫자를 말하지 않는다 —
-                    이유는 바로 위 한 줄이 말하고, 버튼은 어차피 꺼져 있다.
+                  ★ 버튼이 **몇 건이 잡히는지** 말한다 — Σ(보낼 판의 잡힐 보스 수). 판마다 보스 수가 달라 곱으로
+                    세지 않는다. 성공 토스트("일정 N건을 잡았습니다")와 같은 수이고, 판 · 보스 체크를 끄면 바로
+                    줄어든다. 0 건이면 숫자를 말하지 않는다 — 이유는 바로 위 한 줄이 말하고, 버튼은 어차피 꺼져 있다.
                 */}
                 {createSequence.isPending
                   ? "잡는 중…"
@@ -1832,9 +2036,9 @@ export function TimetableRunDialog({
           </div>
         ) : pickedBundle === null ? (
           /*
-            쓰는 중에는 "다른 묶음" 이 막혀 있어 보통은 여기 올 수 없다. 그래도 그사이 재조회로 고른 묶음이
-            목록에서 사라지거나(보관) 그룹이 깨지면(판이 1개로 줄거나 구성원이 바뀌면) 상세가 닫힌다 — 그
-            요청의 실패가 어디에도 안 보이지 않게 남긴다.
+            쓰는 중에는 "다른 파티" 가 막혀 있어 보통은 여기 올 수 없다. 그래도 그사이 재조회로 고른 묶음이
+            목록에서 사라지거나(보관) 고른 파티의 판이 모두 사라지면 상세가 닫힌다 — 그 요청의 실패가 어디에도
+            안 보이지 않게 남긴다.
           */
           createRun.error === null && createSequence.error === null ? null : (
             <div className="flex max-h-[40dvh] flex-col gap-3 overflow-y-auto">
@@ -1857,11 +2061,11 @@ export function TimetableRunDialog({
         ) : (
           <div className="flex flex-col gap-3">
             {/*
-              ★ 실패가 **버튼 바로 위**다(2026-12-10 2라운드 — 그룹 상세와 같은 자리). 확인 단계 본문은 보스 ·
+              ★ 실패가 **버튼 바로 위**다(2026-12-10 2라운드 — 파티 상세와 같은 자리). 확인 단계 본문은 보스 ·
                 참여자 목록으로 길어 스크롤되므로, 맨 아래에 두면 누른 사람 눈에 실패가 안 보일 수 있다.
               ★ `detail`(12px mono) 이 아니라 `description`(14px) — 서버 문장("… 12/16 21:00 흑련 — 다른
                 시각으로 잡거나 …")은 읽고 행동하라는 문장이라 §4 의 14px 하한이다.
-              ★ 높이는 그룹 상세와 같이 `max-h-[40dvh]` 로 막고 버튼 줄은 그 밖이다(본문이 0px 이 되지 않게).
+              ★ 높이는 파티 상세와 같이 `max-h-[40dvh]` 로 막고 버튼 줄은 그 밖이다(본문이 0px 이 되지 않게).
             */}
             {createRun.error === null ? null : (
               <div className="max-h-[40dvh] overflow-y-auto">
@@ -1875,14 +2079,30 @@ export function TimetableRunDialog({
             <div className="flex flex-wrap items-center justify-end gap-2">
               {/*
                 ★ 쓰는 중에는 못 누른다(2026-12-10 3라운드). 누르면 footer 가 사라져, 그 요청의 실패가
-                  창 안 어디에도 안 보이고(창은 살아 있어 토스트도 없다) 다음 묶음을 고르는 순간 지워진다.
+                  창 안 어디에도 안 보이고(창은 살아 있어 토스트도 없다) 다음 파티를 고르는 순간 지워진다.
+                ★ **어디로 가는지 글자로 말한다**(L4). 파티 상세의 `이 판만 따로 →` 로 왔으면 `← 라온 판 목록` 이고
+                  그 파티 상세로, 떠날 때의 체크 그대로 돌아간다(`backFromSingle`). 목록에서 바로 열었거나 그사이 그
+                  파티가 사라졌으면 `다른 파티`(파티 카드 목록 — 파티 상세의 같은 버튼과 같은 글자)다.
+                ★ 화살표는 장식이라 접근 이름에서 뺀다 — 이름은 `라온 판 목록` 이다.
+                📱 파티 이름은 사람이 짓는 값이라 길 수 있다. 버튼은 기본이 `shrink-0` · `whitespace-nowrap` 이라
+                  320px 에서 가로로 넘치므로, 이 버튼만 줄어들 수 있게 하고(`min-w-0 max-w-full shrink`) 글자를 자른다.
               */}
               <Button
                 variant="ghost"
                 disabled={busy}
-                onClick={() => pickBundle(null)}
+                onClick={backFromSingle}
+                className="min-w-0 max-w-full shrink"
               >
-                다른 묶음
+                {backFromSingleParty === null ? (
+                  "다른 파티"
+                ) : (
+                  <>
+                    <span aria-hidden>←</span>
+                    <span className="min-w-0 truncate">
+                      {backFromSingleParty} 판 목록
+                    </span>
+                  </>
+                )}
               </Button>
               <Button onClick={submit} disabled={!canSubmit}>
                 <CalendarPlus aria-hidden size={16} />
@@ -1907,7 +2127,7 @@ export function TimetableRunDialog({
       <div className="flex flex-col gap-4">
         {/*
           ── 시작 요일 · 시각 (2026-12-10) ─────────────────────────────────────────
-          ★ **모든 단계에서 보인다**(목록 · 단건 상세 · 그룹 상세). 묶음을 고른 뒤에야 시각을 바꿀 수 있으면
+          ★ **모든 단계에서 보인다**(목록 · 단건 상세 · 파티 상세). 묶음을 고른 뒤에야 시각을 바꿀 수 있으면
             "몇 시에 잡히나" 를 고르기 전에 볼 수 없다.
           ★ 모양과 헬퍼는 상세 창의 `시각 옮기기` 와 같다(요일 `<select>` + `type="time"` ·
             `minutesFromTimeText` · `kstMoment`). 간격은 격자 스냅과 같은 10분(`step` 은 초 단위).
@@ -1982,40 +2202,56 @@ export function TimetableRunDialog({
           )}
         </section>
 
-        {groupLead !== null ? (
+        {pickedGroup !== null && groupCard !== null ? (
           <>
             {/*
-              ── 그룹 상세 (2026-12-10) ──────────────────────────────────────────────
-              발주: *"그걸 누르면 그 안에서 기본으로 전체 선택 + 체크박스 처럼 되어있게"*. 판 · 보스 · 참여자가
-              **전부 체크된 채** 열리고(제외 집합이 비어 있다), 끈 것만 빠진다. 단건 상세와 같은 자리 · 같은
-              줄 모양(`CHECK_ROW`)이다.
+              ── 파티 상세 (2026-12-10) ──────────────────────────────────────────────
+              발주: *"그걸 누르면 그 안에서 기본으로 전체 선택 + 체크박스 처럼 되어있게"* · *"여기있는 파티
+              묶음으로 보고싶다는거였는데 일정 짤때"*. 활성 묶음이 2개 이상인 파티를 누르면 열린다. 판 · 보스 ·
+              참여자가 **전부 체크된 채** 열리고(제외 집합이 비어 있다 — 이미 고정팟인 판만 빠진 채), 끈 것만
+              빠진다. 단건 상세와 같은 자리 · 같은 줄 모양(`CHECK_ROW`)이다.
               ★ 소요 시간 칸과 고정팟이 **없다.** 판마다 캐릭터가 달라 같은 보스도 분이 다르고(칸 하나로 고칠 수
                 없다), 고정팟은 묶음 하나에 거는 규칙이다. 그 일은 판 줄의 `이 판만 따로 →` 가 여는 **단건 상세**
-                에서 한다(2026-12-10 2라운드) — 그룹에 든 묶음도 단건 상세로 갈 길이 있어야 한다.
+                에서 한다 — 파티 상세에 든 판도 단건 상세로 갈 길이 있어야 한다.
             */}
-            <section className="flex flex-col gap-1">
-              <h3 className="text-overline uppercase text-ink-muted">묶음</h3>
-              <p className="text-body-lg font-semibold text-ink">
-                {groupLead.autoName} · {groupRounds.length}판
-              </p>
-              {/*
-                ★ "캐릭터만 다른" 이라고 말하지 않는다 — 열쇠가 사람 · 보스뿐이라 캐릭터까지 같은 중복 묶음도
-                  같은 그룹이 된다. 판마다 다른 것(캐릭터 · 소속 파티 · 고정팟)은 판 줄이 말한다.
-              */}
+            {/*
+              ★ 머리 = **목록에서 누른 그 파티 카드**의 재료(`groupCard` — 같은 `partyCardOf`): 이름 · 인원 · 보스
+                합집합(아래 보스 체크 목록과 같은 `partyBossUnion` 이라 `보스 M` 과 `갈 보스 N/M` 의 M 이 같다) ·
+                구성원 얼굴. 버튼(`PartyOption`)을 그대로 두면 눌러도 아무 일이 없는 초점
+                대상이 생기므로, 같은 재료를 같은 얼굴 줄 컴포넌트(`BossFaceRow` · `MemberFaceRow`)로 그린다.
+                여기는 상세라 `+N` 으로 접지 않는다(`max={null}` — 접으면 "무엇이 빠졌나" 를 숨긴다).
+            */}
+            <section className="flex flex-col gap-2">
+              <h3 className="text-overline uppercase text-ink-muted">파티</h3>
+              <div className="flex w-full flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <p className="min-w-0 flex-1 truncate text-body-lg font-semibold text-ink">
+                  {groupCard.name}
+                </p>
+                <span className="shrink-0 text-caption tabular-nums text-ink-muted">
+                  {groupCard.memberCount}명
+                  {groupCard.bosses.length === 0
+                    ? ""
+                    : ` · 보스 ${String(groupCard.bosses.length)}`}
+                </span>
+              </div>
+              <BossFaceRow bosses={groupCard.bosses} max={null} />
+              <MemberFaceRow members={groupCard.members} max={null} />
               <p className="text-body-sm text-ink-muted">
-                같은 사람 · 같은 보스 묶음입니다. 체크한 판을 위에서부터, 앞 판이
-                끝나는 시각에 이어 잡습니다. 고정팟 · 소요 시간 수정은 판을 따로
-                열어서 합니다.
+                이 파티의 묶음 {groupRounds.length}판입니다. 체크한 판을
+                위에서부터, 앞 판이 끝나는 시각에 이어 잡습니다. 고정팟 · 소요 시간
+                수정은 판을 따로 열어서 합니다.
               </p>
             </section>
 
             <section className="flex flex-col gap-1.5">
               <h3 className="text-overline uppercase text-ink-muted">
-                판 {goingRounds.length}/{groupRounds.length}
+                판 {checkedRoundCount}/{groupRounds.length}
+                {skippedRoundCount === 0
+                  ? ""
+                  : ` · 건너뜀 ${String(skippedRoundCount)}`}
               </h3>
               <RoundCheckList
-                rounds={groupRounds}
-                excludedIds={excludedRoundIds}
+                rounds={roundPlans}
                 previewByRound={previewByRound}
                 baseStartsAt={groupFirst?.startsAt ?? null}
                 disabled={busy}
@@ -2024,8 +2260,11 @@ export function TimetableRunDialog({
                   clearSequenceError();
                   setExcludedRoundIds((prev) => toggled(prev, bundleId));
                 }}
-                // 그 묶음 하나로 단건 상세 — 그룹 상태는 `pickBundle` 이 비운다("다른 묶음" 은 목록으로).
-                onOpenSingle={(bundleId) => pickBundle(bundleId)}
+                /*
+                  그 묶음 하나로 단건 상세 — 지금 체크를 저장해 두고 연다(L4). 단건의 뒤로(`← 라온 판 목록`)가 이
+                  파티 상세로 그대로 돌아온다.
+                */
+                onOpenSingle={openSingleFromGroup}
               />
               {groupFirst === null || groupLast === null ? null : (
                 <HelperText>
@@ -2042,22 +2281,60 @@ export function TimetableRunDialog({
             </section>
 
             <section className="flex flex-col gap-1.5">
-              <h3 className="text-overline uppercase text-ink-muted">
-                갈 보스 {goingGroupBosses.length}/{groupBosses.length}
-              </h3>
               {/*
-                ★ 보스 · 줄 순서는 기준 판의 것이다. 판마다 실제로 잡히는 순서는 **그 묶음의 순서**이고(서버가
-                  묶음 순서로 거른다), 그룹 열쇠가 같은 보스 집합이라 여기서 끈 보스는 모든 판에서 빠진다.
+                ★ `N/M` — N = **보낼 판에 실제로 들어가는** 서로 다른 보스 수, M = 합집합 크기(L3 —
+                  `goingGroupBossCount` 머리말). 켜져 있어도 체크한 판에 없는 보스는 N 에 들지 않는다.
+                ★ 합집합이 0개면 숫자를 적지 않는다(단건 상세의 `갈 보스` 머리와 같은 규칙 — `0/0` 은 읽을 것이 없다).
               */}
-              <GroupBossCheckList
-                bosses={groupBosses}
-                excludedIds={excludedBossIds}
-                disabled={busy}
-                onToggle={(bossDifficultyId) => {
-                  clearSequenceError();
-                  setExcludedBossIds((prev) => toggled(prev, bossDifficultyId));
-                }}
-              />
+              <h3 className="text-overline uppercase text-ink-muted">
+                갈 보스
+                {groupHasNoBosses
+                  ? ""
+                  : ` ${String(goingGroupBossCount)}/${String(groupBosses.length)}`}
+              </h3>
+              {groupHasNoBosses ? (
+                /*
+                  ⚠️ **이 파티로는 일정을 잡을 수 없다**(M2) — 활성 묶음이 전부 보스 0개다. 단건 상세의 같은 상태와
+                     같은 `EmptyState` · 같은 링크다(할 일이 같다 — 보스는 묶음이 소유하고, 집은 `/parties`). 빈 체크
+                     목록과 "끈 보스는…" 안내는 그리지 않는다 — 끌 보스가 없다.
+                */
+                <EmptyState
+                  title="이 파티의 묶음에 등록된 보스가 없습니다"
+                  description="일정은 묶음에 등록된 보스로 잡힙니다. 먼저 파티 관리에서 묶음에 갈 보스를 담아 주세요."
+                  action={
+                    <Link href="/parties">
+                      <Button variant="secondary" size="sm">
+                        파티 관리로 →
+                      </Button>
+                    </Link>
+                  }
+                />
+              ) : (
+                <>
+                  {/*
+                    ★ 이 파티 판들의 보스 **합집합**이다(`partyBossUnion` — 묶음 순 → 묶음 안 순서). 끈 보스는 그
+                      보스를 가진 **모든 판에서** 빠지고(`RoundPlan.bosses`), 판마다 실제로 잡히는 순서는 그 묶음의
+                      순서다(서버도 묶음 순서로 거른다). 줄 끝의 `N판` 은 **체크한 판 중** 그 보스가 든 판 수이고,
+                      0 이면 `체크한 판에 없음` 이다(L3 — `roundCountByBossId` 머리말).
+                  */}
+                  <GroupBossCheckList
+                    bosses={groupBosses}
+                    excludedIds={excludedBossIds}
+                    roundCountByBossId={roundCountByBossId}
+                    disabled={busy}
+                    onToggle={(bossDifficultyId) => {
+                      clearSequenceError();
+                      setExcludedBossIds((prev) =>
+                        toggled(prev, bossDifficultyId),
+                      );
+                    }}
+                  />
+                  <HelperText>
+                    끈 보스는 그 보스가 든 모든 판에서 빠집니다. 켜진 보스가 하나도
+                    남지 않은 판은 건너뜁니다.
+                  </HelperText>
+                </>
+              )}
             </section>
 
             <section className="flex flex-col gap-1.5">
@@ -2135,8 +2412,17 @@ export function TimetableRunDialog({
           <>
             <section className="flex flex-col gap-1">
               <h3 className="text-overline uppercase text-ink-muted">묶음</h3>
-              <p className="text-body-lg font-semibold text-ink">
-                {pickedBundle.name}
+              {/*
+                ★ **묶음 번호**(`3묶음` — N1 · N2, 파티 상세 판 줄과 같은 `bundleNoLabel`). `이 판만 따로` 로 같은 보스의
+                  2 · 3 · 4묶음을 차례로 열면 이름이 같아, 번호 없이는 지금 어느 판을 보고 있는지 알 수 없었다.
+              */}
+              <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-body-lg font-semibold text-ink">
+                {bundleNoLabel(pickedBundle) === null ? null : (
+                  <span className="shrink-0 tabular-nums text-ink-muted">
+                    {bundleNoLabel(pickedBundle)}
+                  </span>
+                )}
+                <span className="min-w-0 break-words">{pickedBundle.name}</span>
               </p>
               {/*
                 어느 파티의 조합인가. 묶음 이름이 보스 줄임말(`익세 하대 하카 3인`)이라
@@ -2144,12 +2430,11 @@ export function TimetableRunDialog({
 
                 ★ 2026-10-19 — **`파티` 라는 낱말을 붙였다.** 이름만 적혀 있으면
                   `카인 세카대 2인` 이 파티인지 다른 묶음인지 읽는 사람이 알 수 없고,
-                  신고자가 찾아간 곳이 바로 `파티 관리` 였다(`bundleSubtitle` 머리말).
-                ★ ⚠️ **여기서는 이름이 같아도 적는다** — 목록(`bundleSubtitle`)과
-                  판단이 갈리는 유일한 자리다. 근거는 **개수**다: 목록은 한 화면에
-                  33줄이라 같은 이름이 두 번 적히면 그 소음이 진짜 다른 5줄을 덮지만,
-                  여기는 카드 하나이고 **확정 직전**이라 "어느 파티에 잡히는가" 가
-                  빠지면 안 된다. 중복 한 줄이 누락보다 싸다.
+                  신고자가 찾아간 곳이 바로 `파티 관리` 였다(`roundSubtitle` 머리말 ①).
+                ★ ⚠️ **이름이 같아도 적는다.** 여기는 카드 하나이고 **확정 직전**이라
+                  "어느 파티에 잡히는가" 가 빠지면 안 된다 — 중복 한 줄이 누락보다 싸다.
+                  (2026-12-10 부터 목록은 파티 카드라 이 줄이 파티 이름을 말하는 유일한
+                  자리이기도 하다. 파티 상세의 판 줄은 머리가 파티 이름을 말하므로 적지 않는다.)
               */}
               <p className="text-body-sm text-ink-muted">
                 파티 {pickedBundle.partyName}
@@ -2193,7 +2478,7 @@ export function TimetableRunDialog({
                 ★ **조회를 기다리지 않는다.** 재료가 이미 손에 있으므로(목록 payload)
                   "미지정" 이라는 틀린 말을 할 순간이 아예 없다.
               */}
-              {/* 목록 카드와 같은 함수(`bundleMine`) — 예전에는 목록 데이터에서 이 묶음 줄을 다시 찾았다. */}
+              {/* 파티 상세의 판 줄과 같은 함수(`bundleMine`). */}
               <MyCharacterMark mine={bundleMine(pickedBundle)} density="card" />
             </section>
             <section className="flex flex-col gap-1.5">
@@ -2322,7 +2607,7 @@ export function TimetableRunDialog({
                       </strong>
                     </HelperText>
                   )}
-                  {/* 그룹 상세와 같은 판정 · 같은 문장(`startsCrossWeek` · `CROSS_WEEK_NOTE`). */}
+                  {/* 파티 상세와 같은 판정 · 같은 문장(`startsCrossWeek` · `CROSS_WEEK_NOTE`). */}
                   {singleCrossesWeek && goingBosses.length > 0 ? (
                     <HelperText>{CROSS_WEEK_NOTE}</HelperText>
                   ) : null}
@@ -2354,10 +2639,18 @@ export function TimetableRunDialog({
                   <MemberCheckList
                     members={members}
                     /*
-                      얼굴 재료. 묶음 payload 의 `members` 가 파티 구성원 전원의
-                      초상화를 들고 있다(묶음이 사람을 고르지는 않는다).
+                      얼굴 재료. 묶음 payload 의 `members` 는 **파티 단위** 값이다 — 서버가
+                      `fetchParties` 의 `Party.members`(구성원 전원 · 파티 캐릭터 · 초상화)를 묶음마다
+                      그대로 싣는다(`fetchMyBundles`). 묶음이 사람을 고르지는 않는다. 파티 카드의 대체
+                      재료(`partyCardOf`)가 같은 사실에 기댄다.
                     */
                     looks={pickedBundle.members}
+                    /*
+                      ★ **이 묶음으로 가면 데려갈 캐릭터**(N1 — `memberCharacters`). 파티 상세의 판 줄과 같은
+                        값이라, 판 줄에 `캐릭터 A · B부캐` 로 나온 판을 열면 참여자 줄도 `B(B부캐)` 다. 예전에는 파티
+                        기본 캐릭터(`PartyMember.characterName`)를 적어 같은 보스의 판 셋이 똑같이 보였다.
+                    */
+                    bundleCharacters={pickedBundle.memberCharacters}
                     excludedIds={excludedPersonIds}
                     disabled={busy}
                     onToggle={(personId) => {
@@ -2445,7 +2738,7 @@ export function TimetableRunDialog({
             {/*
               ★ 2026-12-10 2라운드 — 목록을 **불러오지 못한 것**과 **없는 것**을 가른다. 예전 조건
                 (`!isPending && characterId === null`)은 실패 때도 참이라 "추적 중인 캐릭터가 없어…" 라는
-                틀린 문장을 냈다. 실패면 재시도가 있는 `ErrorState` 다(그룹 상세와 같은 규칙).
+                틀린 문장을 냈다. 실패면 재시도가 있는 `ErrorState` 다(파티 상세와 같은 규칙).
               ★ 등록 실패 문장은 여기가 아니라 footer 의 버튼 바로 위에 있다.
             */}
             {viewerPersonId === null ? null : charactersFailed ? (
@@ -2620,6 +2913,34 @@ function BossCheckList({
 }
 
 /**
+ * 단건 상세 참여자 줄의 **이름 재료** — 이 묶음으로 가면 데려갈 캐릭터를 넣은 `ParticipantIdentity`(N1).
+ *
+ * ★ 이 묶음의 캐릭터(`memberCharacters[personId]`)가 **먼저**다. 없을 때만(옛 응답 `{}` · 캐시가 낡은 동안 새로
+ *   들어온 사람) 파티 기본값 그대로(`member`)로 떨어진다 — 지금까지의 `participantLabel(member)` 와 같은 글자다.
+ * ★ **본캐 여부는 서버가 준 값**(`isMain` ← `characters.is_main`, P1)이다. `PartyMember.isMainCharacter` 와 같은
+ *   컬럼이라 `participantLabel` 의 규칙(본캐면 괄호 없음)이 파티 화면과 같게 돈다. 예전에는 파티 기본값과 다르면
+ *   `false` 로 두고 "본캐 이름 = 표시명" 에 기댔는데, 표시명은 가입 때의 스냅샷이라 본캐를 바꾸거나 개명하면
+ *   `레벨왕(더저)` 처럼 본캐가 괄호 속 부캐로 나왔다(`/parties` 와 예전 표시는 `레벨왕`).
+ * ★ 캐릭터가 없는 사람은 서버가 이름 자리에 표시명 · `isMain: false` 를 넣으므로 `participantAltCharacterName` 이
+ *   괄호를 붙이지 않는다(이름이 표시명과 같다). 게스트는 언제나 닉네임 하나다(같은 함수의 규칙).
+ */
+function bundleMemberIdentity(
+  member: PartyMember,
+  bundleCharacters: Readonly<Record<string, BundleMemberCharacterWire>>,
+): ParticipantIdentity {
+  // 키가 없을 수 있다(옛 응답 `{}` · 새 구성원) — 타입이 그 사실을 말하게 둔다(`noUncheckedIndexedAccess` 꺼짐).
+  const bundleCharacter: BundleMemberCharacterWire | undefined =
+    bundleCharacters[member.personId];
+  if (bundleCharacter === undefined) return member;
+  return {
+    displayName: member.displayName,
+    isGuest: member.isGuest,
+    characterName: bundleCharacter.name,
+    isMainCharacter: bundleCharacter.isMain,
+  };
+}
+
+/**
  * 갈 파티원을 고르는 목록.
  *
  * ⚠️ **얼굴과 id 가 서로 다른 응답에서 온다.** 등록에 실제로 보내는 값(`personId`)은
@@ -2636,16 +2957,22 @@ function BossCheckList({
  * ★ 번호(`seatNo`)를 함께 그린다. 카톡에서 "1번"으로 부르는 그 번호이고(§1.4), 실측된
  *   파티는 이름이 서로 비슷해 번호가 실제 식별에 쓰인다. 접지 않고 **전원을 그린다** —
  *   여기서 `+2` 로 접으면 "누가 빠졌나"를 숨기는 쪽으로만 작동한다.
+ * ★ 이름 · 얼굴의 캐릭터는 **이 묶음의 캐릭터**다(N1, 2026-12-10 — `bundleMemberIdentity`). 파티 기본 캐릭터가
+ *   아니다 — 같은 보스를 캐릭터만 바꿔 도는 판(묶음 지정)을 열었는데 파티 기본값을 적으면, 판 줄과 다른 말을 하고
+ *   판 셋이 똑같이 보인다.
  */
 function MemberCheckList({
   members,
   looks,
+  bundleCharacters,
   excludedIds,
   disabled,
   onToggle,
 }: {
   readonly members: readonly PartyMember[];
   readonly looks: readonly PartyMemberBrief[];
+  /** 고른 묶음의 `memberCharacters` — 비어 있으면(옛 응답) 파티 기본값으로 떨어진다. */
+  readonly bundleCharacters: Readonly<Record<string, BundleMemberCharacterWire>>;
   readonly excludedIds: ReadonlySet<string>;
   /** 쓰는 중 — 체크를 막는다. */
   readonly disabled: boolean;
@@ -2659,7 +2986,10 @@ function MemberCheckList({
     <ul className="flex flex-col gap-1">
       {members.map((member) => {
         const going = !excludedIds.has(member.personId);
-        const look: PartyMemberBrief = lookByName.get(member.displayName) ?? {
+        const identity = bundleMemberIdentity(member, bundleCharacters);
+        const partyLook: PartyMemberBrief = lookByName.get(
+          member.displayName,
+        ) ?? {
           displayName: member.displayName,
           characterName: member.characterName,
           characterLevel: null,
@@ -2667,6 +2997,33 @@ function MemberCheckList({
           characterImageUrl: null,
           isGuest: member.isGuest,
         };
+        /*
+          ★ 얼굴도 **이 묶음의 캐릭터**여야 한다(N1). `looks` 는 파티 단위 초상화라 묶음 지정 부캐의 그림이 없다 —
+            그 캐릭터가 아닌 얼굴을 옆에 두면 이름과 그림이 다른 캐릭터를 말한다. 그림이 그린 캐릭터
+            (`partyLook.characterName`)와 이 묶음의 캐릭터가 다를 때만 **실루엣 + 그 이름**으로 바꾼다(실루엣은
+            정상 상태 — §2.1.1). 게스트는 캐릭터가 없고 그림이 이름 캐시에서 오므로 바꾸지 않는다. 그림에 캐릭터가
+            없으면(`null`) 비교할 것이 없어 그대로 둔다.
+          ★ 서버가 **캐릭터 없음**의 자리에 넣은 표시명(본캐가 아닌데 이름이 표시명과 같다 — `memberCharacters`
+            머리말)은 바꿀 캐릭터가 아니다. 그때 파티 그림(본캐 폴백 초상화일 수 있다)을 실루엣으로 지우지 않는다.
+        */
+        const noRunCharacter =
+          !identity.isMainCharacter &&
+          identity.characterName === member.displayName;
+        const look: PartyMemberBrief =
+          member.isGuest ||
+          noRunCharacter ||
+          partyLook.characterName === null ||
+          identity.characterName === null ||
+          identity.characterName === partyLook.characterName
+            ? partyLook
+            : {
+                displayName: member.displayName,
+                characterName: identity.characterName,
+                characterLevel: null,
+                characterClass: null,
+                characterImageUrl: null,
+                isGuest: member.isGuest,
+              };
 
         return (
           <li className="min-w-0" key={member.personId}>
@@ -2684,10 +3041,10 @@ function MemberCheckList({
               />
               {/*
                 이름은 `participantLabel` 이 소유한다 — `더저(메검메)` 조합 규칙을
-                여기서 다시 만들면 파티 바와 글자가 갈린다.
+                여기서 다시 만들면 파티 바와 글자가 갈린다. 넣는 캐릭터만 **이 묶음의 것**이다(N1).
               */}
               <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
-                {participantLabel(member)}
+                {participantLabel(identity)}
               </span>
               {member.isGuest ? (
                 <span className="shrink-0 text-caption text-ink-muted">
@@ -2703,32 +3060,44 @@ function MemberCheckList({
 }
 
 /**
- * 그룹 상세의 **판** 목록 — 체크 + 판(묶음) 이름 + (다르면) 소속 파티 + 고정팟 + 내 캐릭터 + 예상 구간 +
- * `이 판만 따로 →` (2026-12-10).
+ * 파티 상세의 **판** 목록 — 체크 + 묶음 번호 + 판(묶음) 이름 + 예상 구간 + 구성원 캐릭터 + (이름이 보스와
+ * 어긋났으면) 실제 보스 + **실제로 잡힐 보스** + 고정팟 + 내 캐릭터 + `이 판만 따로 →` (2026-12-10).
  *
- * ★ 판을 가르는 값은 **내 캐릭터**다(같은 사람 · 같은 보스인 묶음들이라). 그래서 판마다
- *   `MyCharacterMark` 를 적는다 — 목록의 그룹 카드는 한 장에 하나로 적을 수 없어 이 자리로 미뤘다.
+ * ★ 판마다 보스 집합이 다르다(`라온` 의 `하림 하흉 노유 2인` · `하대 하카 익세 2인` …). 그래서 판 줄이
+ *   **그 판에서 실제로 잡힐 보스**(`RoundPlan.bosses` — 그 판 보스 ∩ 켜진 보스, 보내는 바로 그 목록)를 얼굴과
+ *   줄임말로 적고, 보스 체크에서 꺼져 빠진 보스는 `· 노유 뺌` 으로 덧붙인다. 예상 시각도 그 교집합으로 잰다.
+ * ★ 잡힐 보스가 하나도 남지 않은 판은 `고른 보스 없음 · 건너뜀` 이다(14px 문장 · ink 계열). 체크가 켜져 있어도
+ *   보내지 않으므로 줄 바탕은 꺼진 판과 같다 — 체크(내 의사)와 바탕(실제로 보내는가)이 따로 말한다. 묶음에
+ *   보스가 아예 없으면 `등록된 보스 없음` 이다(고칠 곳이 다르다 — `/parties`).
+ * ★ **같은 보스를 캐릭터만 바꿔 도는 판이 흔하다**(`라온` 의 `하대 하카 익세 2인` ×3). 그 판들은 보스 · 이름 ·
+ *   내 캐릭터까지 같고 **파티원의 캐릭터만** 다를 수 있어, 예전 줄은 시각 말고 같은 글자였다(M1, 2026-12-10).
+ *   그래서 판마다 **묶음 번호**(`3묶음` — `bundleNoLabel`)와 **구성원 캐릭터 한 줄**(구성원 번호순 —
+ *   `roundCharacterNames`)을 적고, 체크박스
+ *   · `이 판만 따로` 의 접근 이름도 그 둘을 싣는다. `MyCharacterMark` 는 그대로 둔다 — 내 줄이 묶음 지정인지
+ *   파티 기본값인지(`assigned`)는 캐릭터 한 줄이 말하지 않는다.
  * ★ **이미 고정팟인 판**은 단건 상세와 같은 말(`이미 고정팟 · 매주 …`)을 적고, 처음 열 때 빠져 있다
- *   (`pickGroup`). 빠진 이유가 그 줄에서 읽혀야 하므로 "기본으로 뺐다" 를 함께 적는다.
+ *   (`pickPartyGroup`). 빠진 이유가 그 줄에서 읽혀야 하므로 "기본으로 뺐다" 를 함께 적는다.
  * ★ 줄은 `<div>` 이고 `<label>` 은 **체크 + 글자**까지만 감싼다(`BossCheckList` 와 같은 구조). 같은 줄에
  *   `이 판만 따로 →` 버튼이 있어서다 — 라벨 안에 두 번째 컨트롤을 넣으면 라벨의 짝이 흐려진다.
  * ★ `이 판만 따로 →` 는 그 묶음으로 **단건 상세**를 연다(2026-12-10 2라운드). 고정팟 · 보스별 소요 시간 수정은
- *   단건 상세에만 있고, 판 하나만 잡을 때 나머지 체크를 하나씩 끌 필요도 없어진다.
- * ★ 시각은 **예상**(`previewSequence`)이고, 체크한 판만으로 다시 이어 붙인다 — 가운데 판을 빼면 뒤 판이
- *   당겨지고, 서버도 같은 규칙으로 잡는다. 꺼진 판 · 아직 예상이 없는 판은 `—` 다.
+ *   단건 상세에만 있고, 판 하나만 잡을 때 나머지 체크를 하나씩 끌 필요도 없어진다. 단건의 뒤로(`← 라온 판 목록`)는
+ *   이 파티 상세로, 떠날 때의 체크 그대로 돌아온다(L4 — `openSingleFromGroup` · `backFromSingle`).
+ * ★ 시각은 **예상**(`previewSequence`)이고, 보낼 판만으로 다시 이어 붙인다 — 가운데 판을 빼거나 건너뛰면 뒤
+ *   판이 당겨지고, 서버도 같은 규칙으로 잡는다. 꺼진 판 · 건너뛰는 판 · 아직 예상이 없는 판은 `—` 다.
  * ★ 순서 번호를 그리지 않는다(`<ul>`). 순서는 시각이 말한다.
+ * 📱 320px: 줄이 `flex-wrap` 이라 `이 판만 따로` 는 아래로 떨어지고, 보스 얼굴 줄은 감기며(`BossFaceRow` 의
+ *    `flex-wrap`), 줄임말은 `truncate` 라 가로로 넘치지 않는다.
  */
 function RoundCheckList({
   rounds,
-  excludedIds,
   previewByRound,
   baseStartsAt,
   disabled,
   onToggle,
   onOpenSingle,
 }: {
-  readonly rounds: readonly BundleOptionWire[];
-  readonly excludedIds: ReadonlySet<string>;
+  /** 판마다의 계획 — 체크 여부 · 잡힐 보스 · 빠진 보스(`RoundPlan`). 보내는 값과 같은 변수다. */
+  readonly rounds: readonly RoundPlan[];
   readonly previewByRound: ReadonlyMap<string, SequencePreviewRow>;
   /** 첫 판의 예상 시작 — 날이 바뀐 시각에 날짜를 붙이는 기준(`clockFrom`). 없으면 시각을 `—` 로 둔다. */
   readonly baseStartsAt: Date | null;
@@ -2740,15 +3109,23 @@ function RoundCheckList({
 }) {
   return (
     <ul className="flex flex-col gap-1">
-      {rounds.map((round) => {
-        const checked = !excludedIds.has(round.bundleId);
-        const preview = checked
+      {rounds.map(({ bundle: round, checked, bosses, droppedBosses }) => {
+        const skipped = bosses.length === 0;
+        const sending = checked && !skipped;
+        const preview = sending
           ? (previewByRound.get(round.bundleId) ?? null)
           : null;
-        const subtitle = bundleSubtitle(round);
+        const subtitle = roundSubtitle(round);
+        const characterNames = roundCharacterNames(round);
+        const noLabel = bundleNoLabel(round);
         return (
           <li className="min-w-0" key={round.bundleId}>
-            <div className={CHECK_ROW(checked)}>
+            <div className={CHECK_ROW(sending)}>
+              {/*
+                ★ 체크박스의 접근 이름 = 이 `<label>` 의 글자 전부(암묵 라벨)다. 그 맨 앞이 **묶음 번호 + 판 이름**이고
+                  바로 아래가 **구성원 캐릭터 한 줄**이라(M1) 보스가 같은 판끼리도 이름이 갈린다(번호는 파티 안에서
+                  유일하다). `aria-label` 로 줄이지 않는다 — 그러면 "건너뜀" · 잡힐 보스 같은 상태가 이름에서 빠진다.
+              */}
               <label className="flex min-w-0 flex-1 basis-48 items-start gap-2.5">
                 <span className="flex h-6 shrink-0 items-center">
                   <Checkbox
@@ -2759,6 +3136,17 @@ function RoundCheckList({
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col gap-1">
                   <span className="flex min-w-0 items-baseline gap-2">
+                    {/*
+                      ★ **묶음 번호**(`3묶음`, M1 · N2 — `bundleNoLabel`). `/parties` 의 묶음 목록이 같은 번호를 같은
+                        글자(`N묶음`)로 적고(재배열하지 않는다 — §1.4), 보스 · 이름이 같은 판끼리 말로 부를 수 있는
+                        값이다. `N번` 으로 적지 않는다 — 그건 참여자 자리 번호의 호칭이다. 번호가 없는 묶음(트리거가
+                        채우므로 실제로는 없다)은 적지 않는다.
+                    */}
+                    {noLabel === null ? null : (
+                      <span className="shrink-0 text-body-sm font-semibold tabular-nums text-ink-muted">
+                        {noLabel}
+                      </span>
+                    )}
                     <span className="min-w-0 flex-1 truncate text-body-sm font-semibold text-ink">
                       {round.name}
                     </span>
@@ -2768,10 +3156,47 @@ function RoundCheckList({
                         : `${clockFrom(baseStartsAt, preview.startsAt)}~${clockFrom(baseStartsAt, preview.endsAt)}`}
                     </span>
                   </span>
-                  {/* 소속 파티 · 보스 어긋남 — 목록 카드의 둘째 줄과 같은 판정(`bundleSubtitle`). */}
+                  {/*
+                    ★ **구성원마다 이 판에 데려갈 캐릭터**(M1 — `roundCharacterNames`). 같은 보스를 캐릭터만 바꿔 도는
+                      판(`하대 하카 익세 2인` ×3)은 이 줄이 아니면 시각 말고 다른 것이 없었다. 자르지 않고 감는다
+                      (`break-words`) — 다른 판과 갈리는 이름이 줄 끝에 있을 수 있어서다. 320px 에서도 가로로 넘치지 않는다.
+                  */}
+                  {characterNames.length === 0 ? null : (
+                    <span className="min-w-0 break-words text-body-sm text-ink">
+                      <span className="text-ink-muted">캐릭터 </span>
+                      {characterNames.join(" · ")}
+                    </span>
+                  )}
+                  {/* 이름이 보스와 어긋났을 때만 묶음 전체의 실제 보스(`roundSubtitle` 머리말). */}
                   {subtitle === null ? null : (
                     <span className="truncate text-body-sm text-ink-muted">
                       {subtitle}
+                    </span>
+                  )}
+                  {/*
+                    **이 판에서 실제로 잡힐 보스** — 보내는 `bossDifficultyIds` 그대로다(`RoundPlan.bosses`). 얼굴은
+                    장식(`BossIcon` 은 `aria-hidden`)이고, 이름은 옆의 줄임말이 말한다.
+                  */}
+                  {skipped ? (
+                    <span className="text-body-sm text-ink-muted">
+                      {round.bosses.length === 0
+                        ? "등록된 보스 없음"
+                        : "고른 보스 없음"}
+                      {checked ? " · 건너뜀" : ""}
+                    </span>
+                  ) : (
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <BossFaceRow
+                        bosses={bossBriefsOf(bosses)}
+                        max={null}
+                        density="chip"
+                      />
+                      <span className="min-w-0 flex-1 truncate text-body-sm text-ink-muted">
+                        {bosses.map((boss) => boss.shortName).join(" · ")}
+                        {droppedBosses.length === 0
+                          ? ""
+                          : ` · ${droppedBosses.map((boss) => boss.shortName).join(" · ")} 뺌`}
+                      </span>
                     </span>
                   )}
                   {/*
@@ -2793,13 +3218,15 @@ function RoundCheckList({
                 ★ 접근 이름에 **어느 판인지**를 싣는다(3라운드). 같은 글자의 버튼이 판마다 하나씩이라, 보이는
                   글자만으로는 화면 읽기 프로그램에서 줄들이 갈리지 않는다. 보이는 글자(`이 판만 따로`)를 이름 안에
                   그대로 둔다 — 음성 명령으로 보이는 글자를 말해도 눌리게(WCAG 2.5.3). 화살표는 장식이다.
+                ★ 이름 = **묶음 번호 + 판 이름 + 구성원 캐릭터**(M1 — `roundAccessibleLabel`). 예전에는 판 이름 + 내
+                  캐릭터였는데, 보스가 같고 내 캐릭터도 같은 판(다른 것은 파티원의 캐릭터뿐)이 같은 이름이었다.
               */}
               <Button
                 variant="ghost"
                 size="sm"
                 className="ml-auto shrink-0 text-body-sm"
                 disabled={disabled}
-                aria-label={`${round.name}${round.myCharacterName === null ? "" : ` · ${round.myCharacterName}`} — 이 판만 따로 잡기`}
+                aria-label={`${roundAccessibleLabel(round, characterNames)} — 이 판만 따로 잡기`}
                 onClick={() => onOpenSingle(round.bundleId)}
               >
                 이 판만 따로 <span aria-hidden>→</span>
@@ -2813,22 +3240,29 @@ function RoundCheckList({
 }
 
 /**
- * 그룹 상세의 **갈 보스** 목록 — 체크만 있다 (2026-12-10).
+ * 파티 상세의 **갈 보스** 목록 — 그 파티 판들의 보스 **합집합**, 체크만 있다 (2026-12-10).
  *
  * ★ `BossCheckList` 와 줄 모양(`CHECK_ROW` · 얼굴 · 이름)은 같고 **분 칸과 시각이 없다.** 판마다 캐릭터가
  *   달라 같은 보스도 분 · 시작 시각이 판마다 다르므로, 한 줄에 하나로 적으면 어느 판의 값인지 거짓이 된다.
  *   시각은 판 목록이 판 단위로 적는다. 단건 쪽 컴포넌트에 "분 칸 끄기" 프롭을 더하지 않은 것은 단건 경로를
  *   한 글자도 바꾸지 않기 위해서다.
+ * ★ 끄면 그 보스를 가진 **모든 판에서** 빠진다. 줄 끝의 `N판` 은 **체크한 판 중** 그 보스가 든 판 수다(L3 — 숫자
+ *   주석이라 12px). 체크한 판 어디에도 없으면 줄 끝 숫자 대신 **이름 아래 줄**에 `체크한 판에 없음`(문장이라 14px —
+ *   N4, 이름을 밀지 않는다)이고, 켜져 있어도 줄 바탕은 꺼진 줄과 같다 — 체크(내 의사)와 바탕(실제로 보내는가)이
+ *   따로 말한다(판 줄과 같은 규칙). 머리의 `갈 보스 N/M` 에서도 빠진다.
  * ★ 줄 전체가 `<label>` 이다 — 분 칸이 없으므로 `BossCheckList` 의 "라벨 밖 숫자 칸" 사정이 없다.
  */
 function GroupBossCheckList({
   bosses,
   excludedIds,
+  roundCountByBossId,
   disabled,
   onToggle,
 }: {
   readonly bosses: readonly PartyBundleBossWire[];
   readonly excludedIds: ReadonlySet<string>;
+  /** 보스마다 그 보스가 든 **체크한** 판 수. 없으면 0(체크한 판에 없음). */
+  readonly roundCountByBossId: ReadonlyMap<string, number>;
   /** 쓰는 중 — 체크를 막는다. */
   readonly disabled: boolean;
   readonly onToggle: (bossDifficultyId: BossDifficultyId) => void;
@@ -2837,9 +3271,12 @@ function GroupBossCheckList({
     <ul className="flex flex-col gap-1">
       {bosses.map((entry) => {
         const checked = !excludedIds.has(entry.bossDifficultyId);
+        const roundCount = roundCountByBossId.get(entry.bossDifficultyId) ?? 0;
+        // 켜져 있어도 체크한 판 어디에도 없으면 잡히지 않는다 — 바탕은 "실제로 보내는가" 를 말한다(판 줄과 같은 규칙).
+        const inCheckedRound = roundCount > 0;
         return (
           <li className="min-w-0" key={entry.bossDifficultyId}>
-            <label className={CHECK_ROW(checked)}>
+            <label className={CHECK_ROW(checked && inCheckedRound)}>
               <Checkbox
                 checked={checked}
                 disabled={disabled}
@@ -2850,9 +3287,27 @@ function GroupBossCheckList({
                 difficulty={entry.difficulty}
                 size="sm"
               />
-              <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
-                {entry.koreanName}
+              {/*
+                ★ `체크한 판에 없음` 은 **문장**이라 14px 이고 **이름 아래 줄**이다(N4). 예전에는 12px · `shrink-0` 로
+                  이름 옆에 붙어, 320px 에서 보스 이름을 거의 다 잘라 냈다 — 무엇이 없다는지가 안 보이는 문장이었다.
+                  아래 줄에 두면 이름은 한 줄을 다 쓰고, 문장은 이름을 밀지 않는다.
+              */}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate text-body-sm text-ink">
+                  {entry.koreanName}
+                </span>
+                {inCheckedRound ? null : (
+                  <span className="text-body-sm text-ink-muted">
+                    체크한 판에 없음
+                  </span>
+                )}
               </span>
+              {/* `N판` 은 숫자 주석이라 12px 그대로 줄 끝에 둔다 — 짧아서 이름을 밀지 않는다. */}
+              {inCheckedRound ? (
+                <span className="shrink-0 text-caption tabular-nums text-ink-muted">
+                  {roundCount}판
+                </span>
+              ) : null}
             </label>
           </li>
         );
@@ -2862,12 +3317,15 @@ function GroupBossCheckList({
 }
 
 /**
- * 그룹 상세의 **참여자** 목록 — 체크 + **사람 이름만** (2026-12-10 2라운드).
+ * 파티 상세의 **참여자** 목록 — 체크 + 번호 + **사람 이름** (2026-12-10).
  *
- * ★ 단건의 `MemberCheckList` 는 얼굴(캐릭터 초상화) · 좌석 번호 · `본캐(부캐)` 를 그린다. 셋 다 **판마다 다른**
- *   값이다 — 좌석 번호는 파티마다, 데려가는 캐릭터는 묶음마다 다르다. 첫 판 파티의 값으로 그리면 다른 판에서는
- *   거짓이 된다. 그래서 여기서는 사람의 이름(`displayName` — 정식 사용자는 본캐 닉네임)만 적고, 판마다 다른
- *   것은 판 줄이 말한다. 게스트 표시는 사람에 붙은 사실이라 남긴다.
+ * ★ 한 파티의 판들이라 구성원과 번호(`seatNo` — 카톡에서 "1번" 으로 부르는 그 번호, §1.4)는 판마다 같다.
+ *   그래서 번호는 그린다.
+ * ★ 단건의 `MemberCheckList` 가 그리는 얼굴(캐릭터 초상화)과 `본캐(부캐)` 는 그리지 않는다 — 데려가는 캐릭터는
+ *   **묶음마다** 다르므로(묶음 → 파티 → 본캐) 한 줄에 하나로 적으면 다른 판에서는 거짓이 된다. 사람의 이름
+ *   (`displayName` — 정식 사용자는 본캐 닉네임)만 적고, 판마다 다른 캐릭터는 판 줄의 캐릭터 한 줄이 말한다
+ *   (`roundCharacterNames` — 이 목록과 같은 순서다). 게스트 표시는
+ *   사람에 붙은 사실이라 남긴다.
  * ★ 단건 쪽 컴포넌트에 "이름만" 프롭을 더하지 않았다 — 단건 경로를 한 글자도 바꾸지 않기 위해서다.
  */
 function GroupMemberCheckList({
@@ -2893,6 +3351,11 @@ function GroupMemberCheckList({
                 checked={going}
                 disabled={disabled}
                 onChange={() => onToggle(member.personId)}
+              />
+              <SeatNumber
+                seatNo={member.seatNo}
+                size="sm"
+                tone={going ? "primary" : "muted"}
               />
               <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
                 {member.displayName}
@@ -3009,15 +3472,16 @@ function useGuestLookBackfill(open: boolean, parties: readonly Party[]): void {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * 묶음 목록 — 이 창이 묻는 **유일한 질문**이다.
+ * 파티 카드 목록 — 이 창이 묻는 **유일한 질문**이다.
  *
  * ★ ═══════════════════════════════════════════════════════════════════════════
- *   **한 번 누르면 끝이다** (§1.1.1)
+ *   **파티 하나 = 카드 한 장** (2026-12-10, 발주: *"여기있는 파티 묶음으로 보고싶다는거였는데 일정 짤때"*)
  *   ═══════════════════════════════════════════════════════════════════════════
- *   2026-10-16 까지 이 자리는 **파티** 목록이었다. 묶음이 생긴 뒤에도 클릭 수는
- *   그대로여야 하므로, 파티를 고른 뒤 묶음을 고르는 2단으로 가지 않고 목록 자체를
- *   **평평하게** 만들었다(서버 `GET /api/schedule/bundles/mine`). 어느 파티의 조합인지는
- *   줄의 둘째 줄이 말한다(`PartyOptionData.subtitle`).
+ *   2026-10-16 ~ 2026-12-10 사이 이 자리는 묶음을 평평하게 늘어놓은 목록이었다(서버
+ *   `GET /api/schedule/bundles/mine` — 그 응답은 지금도 재료다). 묶음이 7개인 파티가 카드 7장으로 흩어져
+ *   `/parties` 의 `라온 · 2명 · 보스 8` 카드를 일정 잡기에서 찾을 수 없었다. 이제 묶음을 파티로 모아
+ *   `/parties` 와 같은 카드를 그리고(`partyCardOf`), 묶음이 1개인 파티는 **한 번 누르면 끝**인 예전
+ *   단건 상세 그대로다(§1.1.1). 묶음이 2개 이상이면 파티 상세가 판 체크 목록을 연다.
  *
  * ★ **줄의 모양과 배치는 전부 `PartyOptionGrid` 가 소유한다**(2026-10-04). 두 열 · 좁은
  *   화면 한 열 · `min-w-0` 가로 스크롤 가드 · 얼굴 순서 · `+N` 접기까지 거기 있고,
@@ -3037,8 +3501,8 @@ function BundleList({
   disabled,
 }: {
   /**
-   * ★ `BundleOptionWire` 가 아니라 `PartyOptionData` 다 — 호출부가 묶음을 공용 컴포넌트가
-   *   읽는 모양으로 풀어서 넘기기 때문이다(`partyId` 자리에 **묶음 id 또는 그룹 id** 가 들어간다).
+   * ★ `BundleOptionWire` 가 아니라 `PartyOptionData` 다 — 호출부가 묶음을 파티로 모아 공용 컴포넌트가
+   *   읽는 모양으로 풀어서 넘기기 때문이다(`partyCardOf` — `partyId` 자리에는 **실제 partyId** 가 들어간다).
    *   변환을 여기서 하면 이 목록이 서버 타입을 알아야 하고, 공용 컴포넌트와 이 목록
    *   사이에 뜻이 다른 중간 타입이 하나 더 생긴다.
    */
@@ -3047,13 +3511,13 @@ function BundleList({
   readonly isError: boolean;
   readonly onRetry: () => void;
   /**
-   * ⚠️ 받는 값은 카드의 `PartyOptionData.partyId` 자리 값 — **묶음 id** 또는 **그룹 id**(`group:` 접두사,
-   *    2026-12-10)다. 어느 쪽인지는 호출부(`pickListEntry`)가 가른다.
+   * 받는 값은 카드의 `PartyOptionData.partyId` — 실제 partyId 다. 단건 상세인지 파티 상세인지는
+   * 호출부(`pickListEntry`)가 그 파티의 판 수로 가른다.
    */
   readonly onPick: (id: string) => void;
   /**
    * 쓰는 중 — 목록 전체를 막는다(바깥 `<fieldset disabled>` 하나). 쓰는 중에 다른 카드를 고르면 그
-   * 요청의 결과가 다른 묶음을 보는 창에 떨어진다.
+   * 요청의 결과가 다른 파티를 보는 창에 떨어진다.
    */
   readonly disabled: boolean;
 }) {

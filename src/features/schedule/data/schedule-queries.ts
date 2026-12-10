@@ -42,6 +42,7 @@ import type {
   RunSequenceBody,
   RunSequenceBundle,
   RunSequenceBundleWire,
+  RunSequenceRound,
   RunShareWeightInput,
   RunSharesPayload,
   SaveBundleBody,
@@ -150,7 +151,7 @@ export interface PartyRunResponse {
   readonly fixed: FixedSlotRegistration | null;
 }
 /**
- * `POST /api/schedule/runs/sequence` 의 응답 — 묶음 그룹의 판들을 **이어서** 잡은 결과.
+ * `POST /api/schedule/runs/sequence` 의 응답 — 한 파티의 판(묶음)들을 **이어서** 잡은 결과.
  * `runs` 는 전부(판 순서 · 보스 순서), `bundles` 는 판(묶음)마다 서버가 실제로 쓴 구간이다.
  * (런의 전송 모양이 이 파일에 살아서 `PartyRunResponse` 옆에 둔다. 묶음 요약은 `types.ts`.)
  */
@@ -741,33 +742,32 @@ export async function registerPartyRunBundle(
   };
 }
 
-/** 그룹 이어 잡기의 결과 — 런과 판(묶음) 요약을 `Date` 로 되돌린 것. */
+/** 파티 판 이어 잡기의 결과 — 런과 판(묶음) 요약을 `Date` 로 되돌린 것. */
 export interface RegisteredRunSequence {
   readonly runs: readonly ScheduledRun[];
   readonly bundles: readonly RunSequenceBundle[];
 }
 
 /**
- * → `POST /api/schedule/runs/sequence` — **묶음 그룹의 판들을 이어서** 잡는다(2026-12-10).
+ * → `POST /api/schedule/runs/sequence` — **한 파티의 판(묶음)들을 이어서** 잡는다(2026-12-10).
  *
- * 보내는 것은 첫 시작 시각 · 묶음 id(순서 = 잡히는 순서) · (끈 것이 있을 때만) 갈 보스 · 갈 사람
- * 부분집합이다. 내 캐릭터 · 소요 시간 · 1/n 분모는 서버가 묶음마다 등록 창과 같은 규칙으로 정하고,
- * i 번째 묶음을 앞 묶음이 끝나는 시각에 놓는다. 하나라도 거절되면 아무것도 만들지 않는다.
+ * 보내는 것은 첫 시작 시각 · 판마다 (묶음 id, 그 판에서 잡을 보스) — 배열 순서 = 잡히는 순서 · 갈 사람
+ * 부분집합이다. 판마다 보스 집합이 달라 보스는 판에 붙어 간다(`RunSequenceRound`). 내 캐릭터 · 소요 시간 ·
+ * 1/n 분모는 서버가 판마다 등록 창과 같은 규칙으로 정하고, i 번째 판을 앞 판이 끝나는 시각에 놓는다.
+ * 하나라도 거절되면 아무것도 만들지 않는다.
  */
 export async function registerPartyRunSequence(input: {
   readonly scheduledAt: Date;
-  readonly bundleIds: readonly string[];
-  /** 생략 = 묶음마다 보스 전부. */
-  readonly bossDifficultyIds?: readonly string[];
+  readonly rounds: readonly RunSequenceRound[];
   /** 생략 = 지금 구성원 전원. */
   readonly participantPersonIds?: readonly string[];
 }): Promise<RegisteredRunSequence> {
   const payload: RunSequenceBody = {
     scheduledAt: input.scheduledAt.toISOString(),
-    bundleIds: [...input.bundleIds],
-    ...(input.bossDifficultyIds === undefined
-      ? {}
-      : { bossDifficultyIds: [...input.bossDifficultyIds] }),
+    rounds: input.rounds.map((round) => ({
+      bundleId: round.bundleId,
+      bossDifficultyIds: [...round.bossDifficultyIds],
+    })),
     ...(input.participantPersonIds === undefined
       ? {}
       : { participantPersonIds: [...input.participantPersonIds] }),
@@ -865,14 +865,33 @@ export async function fetchPartyBundles(
 export async function fetchMyBundles(): Promise<readonly BundleOptionWire[]> {
   const body = await request<MyBundlesResponse>("/api/schedule/bundles/mine");
   /*
-    ★ `memberPersonIds` 는 2026-12-10 에 더해진 칸이다. 롤백 · 배포 스큐로 **옛 서버 응답**이 오면 없다 —
-      그대로 두면 그룹 판정(`lib/bundle-groups.ts`)이 렌더 중에 `.length` 를 읽다 일정표 전체가 죽는다.
-      빈 배열로 접으면 그 묶음은 단독 카드로 남는다(예전 목록과 같다). 타입은 필수 그대로다.
+    ★ `memberCharacters` 는 2026-12-10 에 더해진 칸이다. 롤백 · 배포 스큐로 **옛 서버 응답**이 오면 없다 — 타입은
+      필수이므로 빈 지도로 접어 타입이 거짓말하지 않게 한다. 빈 지도면 파티 상세의 판 줄이 구성원 캐릭터 줄을
+      그리지 않고 단건 참여자 줄이 파티 기본값으로 떨어질 뿐이다(`undefined` 를 읽으면 렌더 중에 터진다).
+    ★ **값 모양까지 본다**(P1). 같은 날 값이 `string` 이던 모양이 있었다(그때 이름은 `memberCharacterNames`).
+      값 하나라도 `{ name: string, isMain: boolean }` 이 아니면 지도 전체를 `{}` 로 접는다 — 반만 믿으면 판 줄에서
+      사람이 빠지거나 본캐 여부를 지어내야 한다. 전부 버리면 예전(이 칸이 없던) 화면과 같은 글자가 나온다.
   */
   return body.bundles.map((bundle) =>
-    Array.isArray(bundle.memberPersonIds)
+    isMemberCharacterMap(bundle.memberCharacters)
       ? bundle
-      : { ...bundle, memberPersonIds: [] },
+      : { ...bundle, memberCharacters: {} },
+  );
+}
+
+/** `BundleOptionWire.memberCharacters` 모양인가 — 객체이고, 값이 전부 `{ name: string, isMain: boolean }`. */
+function isMemberCharacterMap(
+  value: unknown,
+): value is BundleOptionWire["memberCharacters"] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return Object.values(value).every(
+    (entry: unknown) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as { name?: unknown }).name === "string" &&
+      typeof (entry as { isMain?: unknown }).isMain === "boolean",
   );
 }
 

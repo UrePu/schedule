@@ -130,6 +130,17 @@ export function CharacterPickerTrigger({
       queryKeys.db.characters.forRuns(),
       queryKeys.db.bossPlans.root(),
       queryKeys.db.dashboard.root(),
+      /*
+        ★ 본캐(`is_main`)와 추적(`is_tracked`)은 `runCharacterOf` 의 셋째 출처다(2026-12-10, §2.4 Rule 5) —
+          파티 캐릭터가 없는 구성원은 **추적 중인 본캐**로 간다. 그 판정과 본캐 여부(`더저` ↔ `더저(메검메)`)를
+          읽는 목록이 `party.*` 아래에 여럿이다.
+          · `myBundles()` — 일정 잡기 창의 판 줄 캐릭터(`memberCharacters` 의 `isMain`) · 분. 명시해 둔다:
+            아래 `root()` 가 접두사로 덮지만, 누가 그 줄을 좁히면 이 목록이 조용히 끊긴다.
+          · `party.root()` — 어느 파티에 이 사람이 있는지 이 화면은 모른다. 그래서 `bundles(partyId)` ·
+            `members(partyId)` (`isMainCharacter`) · `list()` (임베드한 `is_main`)를 공통 접두사로 함께 덮는다.
+      */
+      queryKeys.db.party.myBundles(),
+      queryKeys.db.party.root(),
     ],
     rollbackTitle: "추적 캐릭터를 저장하지 못했습니다",
     rollbackDescription: (selection) =>

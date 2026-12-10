@@ -36,7 +36,7 @@ export {
   fetchRunShares,
   removePartyRun,
   registerPartyRunBundle,
-  // 묶음 그룹(돌먹 판들) 이어 잡기(2026-12-10) — 일정표 등록 창의 그룹 카드 상세.
+  // 한 파티의 판(묶음)들 이어 잡기(2026-12-10) — 일정표 등록 창의 파티 상세.
   registerPartyRunSequence,
   removePartyRuns,
   resetPartyShares,

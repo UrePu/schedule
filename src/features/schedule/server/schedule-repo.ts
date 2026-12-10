@@ -96,6 +96,7 @@ import {
   type RunCycleTarget,
 } from "../lib/run-clear-relation";
 import type {
+  BundleMemberCharacterWire,
   BundleOptionWire,
   BundleShareInput,
   ChangeRunParticipantCharacterBody,
@@ -2943,12 +2944,19 @@ export async function fetchMyBundles(
     참여자들의 배율 합산 미리보기를 서버와 같은 입력으로 그린다(`resolveBossDuration`).
     ★ 왕복은 구성원 + 본캐 + 값 세 번이고 파티·묶음 수와 무관하다.
   */
+  /*
+    ★ **번호(`member_no`)순으로 읽는다**(2026-12-10). 아래 `membersByParty` 가 이 순서를 그대로 이어받고,
+      `memberCharacters` 지도의 키 순서가 곧 화면의 "구성원 캐릭터 한 줄" 순서다 — 참여자 체크 목록
+      (`fetchPartyMembers`, 같은 `member_no` 순)과 같은 순서여야 구성원 조회 전후로 줄이 바뀌지 않는다.
+    ★ `display_name` 은 캐릭터가 없는 사람의 이름 자리다(같은 지도 — 아래 ★).
+  */
   const allMembers = unwrap(
     await db
       .from("party_participants")
-      .select("id,party_id,user_id,guest_id,character_id")
+      .select("id,party_id,user_id,guest_id,character_id,display_name,member_no")
       .in("party_id", partyIds)
-      .is("left_at", null),
+      .is("left_at", null)
+      .order("member_no", { ascending: true }),
     "묶음 구성원 캐릭터 조회",
   ).flatMap((row) => {
     const personId = row.user_id ?? row.guest_id;
@@ -2960,6 +2968,7 @@ export async function fetchMyBundles(
         personId,
         isGuest: row.user_id === null,
         characterId: row.character_id,
+        displayName: row.display_name,
       },
     ];
   });
@@ -2989,17 +2998,52 @@ export async function fetchMyBundles(
     ]),
   );
 
-  const [characterNameById, fixedSlotByBundle] = await Promise.all([
-    loadBundleCharacterNames(db, [
-      ...raws.flatMap((raw) =>
-        raw.party_bundle_characters.flatMap((row) =>
+  const [characterById, fixedSlotByBundle] = await Promise.all([
+    /*
+      ★ 이름이 필요한 캐릭터 전부를 **한 번의 `.in()`** 으로 — 묶음 지정 · 내 파티 기본값에 더해
+        (2026-12-10) **구성원 전원의 파티 기본값과 본캐**까지. 판 줄의 구성원 캐릭터 한 줄
+        (`memberCharacters`)이 `runCharacterOf` 가 고를 수 있는 세 출처 어디에서든 이름을 찾아야
+        한다. 묶음마다 묻지 않는다 — 왕복은 묶음 수와 무관하게 한 번이다.
+      ★ `is_main` 도 함께 읽는다(P1, 2026-12-10). 화면이 `participantLabel` 의 규칙(본캐면 괄호 없음)으로
+        그리려면 **그 캐릭터가 그 사람의 본캐인가**를 알아야 한다. 표시명(`display_name`)은 가입 때 정해진
+        스냅샷이라 본캐를 바꾸거나 개명해도 따라가지 않으므로, 이름 비교로는 가를 수 없다(`레벨왕` 으로
+        가입해 본캐가 `더저` 면 `레벨왕(더저)` 가 나왔다). 판정은 `PartyMember.isMainCharacter` 와 같은
+        컬럼(`characters.is_main`)이다 — 본캐 id 지도(`mainCharacterByUser`)와 비교하지 않는 이유는 그 지도가
+        **파티 캐릭터가 없는 사람만** 담고(`mainLookupUserIds`) 추적 중인 본캐만 담기 때문이다.
+        `loadBundleCharacterNames` 는 `fetchPartyBundles` 도 쓰므로 모양을 바꾸지 않고 여기서 직접 읽는다.
+    */
+    (async () => {
+      const ids = unique([
+        ...raws.flatMap((raw) =>
+          raw.party_bundle_characters.flatMap((row) =>
+            row.character_id === null ? [] : [row.character_id],
+          ),
+        ),
+        ...myParticipants.flatMap((row) =>
           row.character_id === null ? [] : [row.character_id],
         ),
-      ),
-      ...myParticipants.flatMap((row) =>
-        row.character_id === null ? [] : [row.character_id],
-      ),
-    ]),
+        ...allMembers.flatMap((member) =>
+          member.characterId === null ? [] : [member.characterId],
+        ),
+        ...mainCharacterByUser.values(),
+      ]);
+      if (ids.length === 0) {
+        return new Map<string, { readonly name: string; readonly isMain: boolean }>();
+      }
+      const rows = unwrap(
+        await db
+          .from("characters")
+          .select("id,character_name,is_main")
+          .in("id", ids),
+        "묶음 캐릭터 이름 조회",
+      );
+      return new Map(
+        rows.map(
+          (row) =>
+            [row.id, { name: row.character_name, isMain: row.is_main }] as const,
+        ),
+      );
+    })(),
     /*
       ★ 등록 창이 **이미 고정된 묶음**의 고정 체크를 막는다(2026-12-08 2라운드 D4). 왕복 한 번이고
         묶음 수와 무관하다. 마이그레이션 전에는 빈 지도라 전부 `null` 로 접힌다.
@@ -3059,12 +3103,35 @@ export async function fetchMyBundles(
             : [[row.participant_id, row.character_id] as const],
         ),
       );
+      /*
+        ★ 분과 캐릭터가 **같은 캐릭터**를 가리키도록 `runCharacterOf` 를 한 번만 부르고 두 지도에 함께
+          넣는다(`BundleOptionWire.memberCharacters` 머리말).
+        ★ 캐릭터 지도는 **구성원 번호순으로 채운다**(위 `allMembers` 의 ORDER BY). 키가 UUID(`personId`)라 정수
+          인덱스로 읽히지 않으므로 객체는 넣은 순서를 지키고, `JSON.stringify` 도 그 순서로 쓴다 — 화면이 키
+          순서를 그대로 읽는다(`roundCharacterNames`).
+        ★ 캐릭터가 없으면(게스트 · 정하지 않았고 본캐도 추적하지 않음 · 행을 못 찾음) 이름은 **그 사람의 표시명**
+          (`party_participants.display_name`)이고 `isMain` 은 `false` 다. 화면의 `participantLabel` 이 캐릭터 없는
+          사람을 부르는 값과 같다(정식 사용자는 가입 때의 이름, 게스트는 닉네임 — 괄호 없음).
+        ★ `isMain` 은 그 캐릭터 행의 `is_main` 이다(위 조회 ★ — P1). 게스트는 캐릭터가 없으므로 언제나 `false`.
+      */
       const memberBossMinutes: Record<string, CharacterBossMinutes | null> = {};
+      const memberCharacters: Record<string, BundleMemberCharacterWire> = {};
       for (const member of membersByParty.get(raw.party_id) ?? []) {
+        const runCharacterId = runCharacterOf(
+          member,
+          bundleCharacterByParticipant,
+          mainCharacterByUser,
+        );
         memberBossMinutes[member.personId] = bossMinutesOfCharacter(
-          runCharacterOf(member, bundleCharacterByParticipant, mainCharacterByUser),
+          runCharacterId,
           minutesByCharacter,
         );
+        const runCharacter =
+          runCharacterId === null ? undefined : characterById.get(runCharacterId);
+        memberCharacters[member.personId] =
+          runCharacter === undefined
+            ? { name: member.displayName, isMain: false }
+            : { name: runCharacter.name, isMain: runCharacter.isMain };
       }
       return [
         {
@@ -3086,14 +3153,11 @@ export async function fetchMyBundles(
           myCharacterName:
             effectiveCharacterId === null
               ? null
-              : (characterNameById.get(effectiveCharacterId) ?? null),
+              : (characterById.get(effectiveCharacterId)?.name ?? null),
           // 묶음 쪽에 행이 있을 때만 "지정" 이다. 파티 폴백은 지정이 아니다.
           myCharacterAssigned: bundleCharacterId !== null,
           memberBossMinutes,
-          // 그룹 판정 열쇠(`BundleOptionWire.memberPersonIds`) — 위 지도와 같은 구성원 목록에서 명시적으로.
-          memberPersonIds: (membersByParty.get(raw.party_id) ?? []).map(
-            (member) => member.personId,
-          ),
+          memberCharacters,
           fixedSlot: fixedSlotBriefOf(fixedSlotByBundle.get(raw.id) ?? null),
         },
       ];
@@ -5544,7 +5608,7 @@ export type PartyRunsRequest = CreateRunBundleInput & {
 } & FixedSlotRunStamp;
 
 /**
- * 묶음 그룹 이어 잡기(`run-sequence.ts`) 전용 — 참여자와 인원을 호출자가 정하지 않고 **계획이 읽은
+ * 한 파티의 판(묶음)들 이어 잡기(`run-sequence.ts`) 전용 — 참여자와 인원을 호출자가 정하지 않고 **계획이 읽은
  * 지금 구성원**으로 정한다(2026-12-10). `"allMembers"` = 전원, `{ only }` = 전원 ∩ `only`.
  *
  * ★ 호출자가 구성원을 먼저 읽어 넘기면 계획이 구성원을 **한 번 더** 읽는다. 그 사이에 한 명이

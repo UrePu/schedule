@@ -1,92 +1,90 @@
 /**
- * 일정 잡기 목록의 **묶음 그룹** — 같은 사람 · 같은 보스인 묶음들을 카드 하나로 (2026-12-10)
+ * 일정 잡기 목록의 **파티 카드** — 묶음을 파티로 모은다. 파티 하나 = 카드 한 장 (2026-12-10)
  *
- * 발주: *"1묶음 1 카드. 누르면 상세정보로"* — 확인된 뜻은 **"돌먹 파티들을 한 카드로"** 다. 같은
- * 두 사람이 보스는 같고 캐릭터만 다른 묶음(`본캐 림흉 돌먹` · `은월 림흉 돌먹` · 같은 파티 안의
- * 같은 보스 묶음 2개)을 따로 늘어놓으면 목록이 같은 카드로 도배되고, 한 번에 이어 잡을 수도 없다.
+ * 발주(받은 순서 그대로):
+ *   1) *"돌먹이나 묶음을 한번에 넣는방법"*
+ *   2) *"한 묶음은 한 뭉탱이로 보여주라니까? 그걸 누르면 그 안에서 기본으로 전체 선택 + 체크박스 처럼
+ *      되어있게ㅇㅇ 1묶음 1 카드. 누르면 상세정보로"*
+ *   3) `/parties` 의 `라온 — 2명 · 보스 8` 카드를 보이며 *"2명 보스 8묶음 인데 이건 어디있는거임??"*
+ *   4) *"아니.. 여기있는 파티 묶음으로 보고싶다는거였는데 일정 짤때"*
  *
- * ★ 열쇠 = (그 묶음 파티의 **지금 구성원 personId 집합**, 그 묶음 **보스 id 집합**). 파티가 달라도
- *   열쇠가 같으면 같은 그룹이다. 캐릭터는 열쇠에 넣지 않는다 — 그것이 판마다 다른 바로 그 값이다.
- * ★ 집합으로 본다(정렬한 문자열). 보스 **순서**가 달라도 같은 그룹이고, 판마다 순서는 그 묶음의
- *   것을 따른다(서버 `run-sequence.ts` 가 묶음 순서로 거른다).
- * ★ 묶음이 2개 이상일 때만 그룹이다. 보스나 구성원이 없는 묶음은 그룹에 넣지 않는다 — 그 판은
- *   어차피 서버가 400 으로 거절하고, 단독 카드의 상세 창이 왜 안 되는지를 말한다.
- * ★ 카드 순서 = 그룹 첫 묶음의 원래 목록 위치, 그룹 안 판 순서 = 원래 목록 순서. 서버가 정한 목록
- *   순서(파티 이름 → 묶음 번호)를 흩뜨리지 않는다.
+ * ★ 발주자가 말한 "묶음 1개" 는 **`/parties` 에 보이는 파티 하나**다. 이 파일은 R7-O(`c2da8eb`)의 그룹
+ *   판정을 **대체**했다 — 그때는 "묶음" 을 "같은 사람 · 같은 보스" 로 읽어 파티 경계를 넘어 한 카드로
+ *   모았고, 발주자가 4) 로 바로잡았다. 열쇠는 이제 `partyId` 하나뿐이다.
+ * ★ 카드 순서 = 그 파티 첫 묶음이 원래 목록에서 서 있던 위치, 파티 안 판 순서 = 원래 목록 순서. 서버가
+ *   파티 이름 → 묶음 번호로 정렬해 내려 준다(`fetchMyBundles`) — 그 순서를 흩뜨리지 않는다.
+ * ★ **묶음이 1개인 파티도 엔트리를 낸다.** 1개면 단건 상세, 2개 이상이면 파티 상세를 여는 판단은 화면
+ *   (`timetable-run-dialog.tsx`)이 한다. 여기서 두 모양으로 가르면 "파티 하나 = 카드 한 장" 이 두 갈래가 된다.
+ * ★ 활성 묶음이 없는 파티는 목록 payload 에 아예 없으므로 엔트리도 없다.
  */
 
-import type { BundleOptionWire } from "../types";
+import type { BundleOptionWire, PartyBundleBossWire } from "../types";
 
-/** 그룹 판정에 필요한 것만 — 테스트나 다른 화면이 전체 wire 를 만들지 않아도 되게. */
-export type GroupableBundle = Pick<
-  BundleOptionWire,
-  "bundleId" | "memberPersonIds" | "bosses"
->;
+/** 모으는 데 필요한 것만 — 테스트나 다른 화면이 전체 wire 를 만들지 않아도 되게. */
+export type PartyGroupableBundle = Pick<BundleOptionWire, "partyId">;
 
-export type BundleListEntry<B extends GroupableBundle = BundleOptionWire> =
-  | { readonly kind: "single"; readonly bundle: B }
-  | {
-      readonly kind: "group";
-      /** 목록 · 선택 상태의 열쇠. 묶음 id(UUID)와 겹치지 않게 접두사를 붙인다. */
-      readonly groupId: string;
-      /** 원래 목록 순서 그대로 — 이 순서가 이어 잡는 기본 순서다. */
-      readonly bundles: readonly B[];
-    };
-
-const GROUP_ID_PREFIX = "group:";
-
-/**
- * 그룹 열쇠. 그룹에 들 수 없는 묶음(보스 0 · 구성원 0 · 구성원 칸 없음)은 `null`.
- * ★ `memberPersonIds` 가 배열이 아니면(롤백 · 배포 스큐로 옛 서버 응답) 단독이다. 렌더 중에 불리므로
- *   여기서 던지면 일정표 전체가 죽는다 — 타입이 필수라도 실제 응답을 믿지 않는다(`fetchMyBundles` 도 접는다).
- */
-export function bundleGroupKey(bundle: GroupableBundle): string | null {
-  if (
-    !Array.isArray(bundle.memberPersonIds) ||
-    !Array.isArray(bundle.bosses) ||
-    bundle.bosses.length === 0 ||
-    bundle.memberPersonIds.length === 0
-  ) {
-    return null;
-  }
-  const people = [...new Set(bundle.memberPersonIds)].sort().join(",");
-  const bosses = [
-    ...new Set(bundle.bosses.map((boss) => boss.bossDifficultyId)),
-  ]
-    .sort()
-    .join(",");
-  return `${people}|${bosses}`;
+/** 한 파티의 활성 묶음들(= 그 파티의 판들). */
+export interface PartyBundleGroup<
+  B extends PartyGroupableBundle = BundleOptionWire,
+> {
+  readonly partyId: string;
+  /** 원래 목록 순서 그대로 — 이 순서가 이어 잡는 기본 순서다. **언제나 1개 이상.** */
+  readonly bundles: readonly [B, ...B[]];
 }
 
-/** 묶음 목록 → 카드 목록. 그룹이 아닌 묶음은 지금과 같은 단독 카드다. */
-export function groupBundles<B extends GroupableBundle>(
+/** 묶음 목록 → 파티 카드 목록. 파티마다 엔트리 하나(묶음이 1개여도). */
+export function groupBundlesByParty<B extends PartyGroupableBundle>(
   bundles: readonly B[],
-): readonly BundleListEntry<B>[] {
-  const byKey = new Map<string, B[]>();
+): readonly PartyBundleGroup<B>[] {
+  const byParty = new Map<string, [B, ...B[]]>();
+  const order: string[] = [];
   for (const bundle of bundles) {
-    const key = bundleGroupKey(bundle);
-    if (key === null) continue;
-    const members = byKey.get(key);
-    if (members === undefined) byKey.set(key, [bundle]);
-    else members.push(bundle);
-  }
-
-  const entries: BundleListEntry<B>[] = [];
-  const emitted = new Set<string>();
-  for (const bundle of bundles) {
-    const key = bundleGroupKey(bundle);
-    const members = key === null ? undefined : byKey.get(key);
-    if (key === null || members === undefined || members.length < 2) {
-      entries.push({ kind: "single", bundle });
-      continue;
+    const bucket = byParty.get(bundle.partyId);
+    if (bucket === undefined) {
+      byParty.set(bundle.partyId, [bundle]);
+      order.push(bundle.partyId);
+    } else {
+      bucket.push(bundle);
     }
-    if (emitted.has(key)) continue;
-    emitted.add(key);
-    entries.push({
-      kind: "group",
-      groupId: `${GROUP_ID_PREFIX}${key}`,
-      bundles: members,
-    });
   }
-  return entries;
+  return order.flatMap((partyId) => {
+    const bucket = byParty.get(partyId);
+    return bucket === undefined ? [] : [{ partyId, bundles: bucket }];
+  });
+}
+
+/** 목록에서 파티 하나를 찾는다. 그 파티의 활성 묶음이 모두 사라졌으면 `null`. */
+export function findPartyGroup<B extends PartyGroupableBundle>(
+  groups: readonly PartyBundleGroup<B>[],
+  partyId: string | null,
+): PartyBundleGroup<B> | null {
+  if (partyId === null) return null;
+  return groups.find((group) => group.partyId === partyId) ?? null;
+}
+
+/**
+ * 파티 판들의 **보스 합집합** — 묶음 순 → 묶음 안 순서, 중복 제거.
+ *
+ * ★ 순서 규칙은 `/parties` 카드의 "보스 N" 을 만드는 서버 `loadPartyBossBriefs` 와 같다(묶음 번호 →
+ *   `sort_order`, 처음 본 것만). 묶음은 이미 묶음 번호 순으로, 묶음 안 보스는 `sort_order` 순으로 내려오므로
+ *   순서대로 훑으며 처음 본 것만 담는다.
+ * ⚠️ **결과는 같지 않을 수 있다** — 서버 쪽(`Party.bosses`)은 **12개에서 자르고**(`MAX_PARTY_BOSS_BRIEFS`),
+ *    조회가 실패하면 **조용히 빈 배열**이다. 이 함수는 상한이 없고 묶음 payload 에서 바로 계산한다. 그래서
+ *    일정 잡기 창은 카드 · 파티 상세 머리 · 보스 체크 목록 모두 이 함수의 값을 쓴다(한 화면 안에서 보스 수가
+ *    갈라지지 않게). 보스가 13개 이상인 파티면 `/parties` 카드는 `보스 12`, 이 창은 실제 수를 적는다.
+ * ★ 같은 보스가 두 판에 있으면 **첫 판의 줄**을 쓴다(이름 · 난이도는 판마다 같다 — 보스 마스터 값이다).
+ */
+export function partyBossUnion(
+  bundles: readonly Pick<BundleOptionWire, "bosses">[],
+): readonly PartyBundleBossWire[] {
+  const seen = new Set<string>();
+  const union: PartyBundleBossWire[] = [];
+  for (const bundle of bundles) {
+    for (const boss of bundle.bosses) {
+      if (seen.has(boss.bossDifficultyId)) continue;
+      seen.add(boss.bossDifficultyId);
+      union.push(boss);
+    }
+  }
+  return union;
 }

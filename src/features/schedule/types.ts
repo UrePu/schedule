@@ -798,11 +798,27 @@ export interface BundleOptionWire {
    */
   readonly memberBossMinutes: Readonly<Record<string, CharacterBossMinutes | null>>;
   /**
-   * 그 파티의 **지금 구성원 전원**의 `personId`(2026-12-10). 일정 잡기 창이 "같은 사람 · 같은 보스"
-   * 묶음을 카드 하나로 묶는 열쇠다(`lib/bundle-groups.ts`). `memberBossMinutes` 의 키와 같은 집합이지만
-   * 그 키에 기대지 않는다 — 그 지도는 분을 싣기 위한 것이라 언젠가 빈 줄을 빼면 그룹이 조용히 갈라진다.
+   * 구성원마다 **이 묶음으로 일정에 가면 데려갈 캐릭터**(묶음 → 파티 → 본캐, 2026-12-10) — 이름과 **본캐 여부**.
+   * 키 = `personId`, 값 = `BundleMemberCharacterWire`. 캐릭터가 없으면(게스트 · 아무 것도 정하지 않았고 본캐도
+   * 추적하지 않음) 이름은 **그 사람의 표시명**(`party_participants.display_name`)이고 `isMain` 은 `false` 다 —
+   * 화면의 `participantLabel` 이 캐릭터 없는 사람을 부르는 값과 같다.
+   *
+   * ★ **키 순서 = 구성원 번호(`member_no`) 순**이다. 서버가 그 순서로 채우고, 키가 UUID 라 정수 인덱스로 읽히지
+   *   않아 객체 · JSON 모두 넣은 순서를 지킨다(실측 — 정수처럼 보이는 키만 앞으로 재정렬된다). 화면은 이 순서를
+   *   그대로 쓴다 — 구성원 조회를 기다리지 않으므로 조회 전후로 판 줄이 바뀌지 않는다.
+   * ★ 서버가 `memberBossMinutes` 와 **같은 함수**(`runCharacterOf`)로 고른다 — 미리보기 분과 이 캐릭터가
+   *   다른 캐릭터를 가리키면 화면이 거짓말을 한다.
+   * ★ 왜 있나: 파티 상세의 판 줄은 보스가 같은 판끼리(`라온` 의 `하대 하카 익세 2인` ×3) **시각 말고는
+   *   똑같았다.** 그런 판들이 다른 것은 **누가 어느 캐릭터로 가는가**뿐이라, 그 한 줄이 판을 구별한다. 단건
+   *   상세의 참여자 줄도 이 값을 먼저 쓴다(파티 기본 캐릭터가 아니라 **이 묶음의** 캐릭터).
+   * ★ 왜 본캐 여부까지 싣나(P1): 단건 참여자 줄은 `participantLabel` 규칙(본캐면 괄호 없음)으로 그린다. 표시명은
+   *   가입 때 정해진 스냅샷이라 본캐를 바꾸거나 개명해도 따라가지 않으므로, 화면이 이름 비교로 본캐를 가리면
+   *   `레벨왕(더저)` 처럼 **본캐가 괄호 속 부캐**로 나온다.
+   * ⚠️ 2026-12-10 에 더해진 칸이다. 옛 서버 응답(배포 스큐)에는 없고, 값 모양이 맞지 않는 응답과 함께 클라이언트가
+   *   `{}` 로 접는다(`fetchMyBundles`). 빈 지도면 판 줄은 캐릭터 줄을 그리지 않고, 단건 참여자 줄은 파티 기본값
+   *   (`participantLabel(member)`)으로 떨어진다.
    */
-  readonly memberPersonIds: readonly string[];
+  readonly memberCharacters: Readonly<Record<string, BundleMemberCharacterWire>>;
   /**
    * 이 묶음의 **활성 고정팟**(2026-12-08 2라운드). 있으면 등록 창이 고정 체크를 막고
    * `이미 고정팟 · 매주 목 21:00` 을 보여 준다 — 한 묶음에 활성 규칙은 하나다. 서버도 런을 만들기
@@ -811,35 +827,69 @@ export interface BundleOptionWire {
   readonly fixedSlot: FixedSlotBrief | null;
 }
 
+/**
+ * 판(묶음)으로 일정에 가면 **한 구성원이 데려갈 캐릭터** — `BundleOptionWire.memberCharacters` 의 값(2026-12-10).
+ */
+export interface BundleMemberCharacterWire {
+  /** 캐릭터 이름. 캐릭터가 없으면 그 사람의 표시명(`party_participants.display_name`). */
+  readonly name: string;
+  /**
+   * 그 캐릭터가 그 사람의 **본캐**인가 ← `characters.is_main`(`PartyMember.isMainCharacter` 와 같은 컬럼).
+   * 게스트 · 캐릭터 없음은 `false`. 화면이 `participantLabel` 의 `isMainCharacter` 로 넣는다.
+   */
+  readonly isMain: boolean;
+}
+
 /** `GET /api/schedule/bundles/mine` 의 응답 본문. */
 export interface MyBundlesResponse {
   readonly bundles: readonly BundleOptionWire[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 묶음 그룹(돌먹 판들)을 이어서 잡기 — `POST /api/schedule/runs/sequence` (2026-12-10)
+// 파티의 판(묶음)들을 이어서 잡기 — `POST /api/schedule/runs/sequence` (2026-12-10)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * 한 번에 잡는 묶음(판) 수. 하한 1 = 그룹에서 한 판만 남겨도 잡을 수 있어야 한다. 상한 10 = 발주
- * 사례(같은 사람들의 돌먹 묶음 6개)에 여유를 둔 값이고, 묶음마다 계획 왕복이 차례로 돌기 때문에
- * 끝없이 열지 않는다. 라우트 검증 · 서버 함수 · 화면이 이 두 값을 함께 읽는다.
+ * 한 번에 잡는 판(묶음) 수. 하한 1 = 파티 상세에서 한 판만 남겨도 잡을 수 있어야 한다. 상한 10 = 실측
+ * 파티(`라온` 활성 묶음 7개)에 여유를 둔 값이고, 판마다 계획 왕복이 차례로 돌기 때문에 끝없이 열지
+ * 않는다. 라우트 검증 · 서버 함수 · 화면이 이 두 값을 함께 읽는다.
  */
 export const RUN_SEQUENCE_MIN_BUNDLES = 1;
 export const RUN_SEQUENCE_MAX_BUNDLES = 10;
+/** 한 판에서 잡는 보스 수 상한 — 묶음 하나에 담을 수 있는 보스 수(묶음 라우트 24)와 같다. */
+export const RUN_SEQUENCE_MAX_ROUND_BOSSES = 24;
 
-/** 요청 본문. `bundleIds` 의 순서가 곧 잡히는 순서다. */
+/**
+ * 판 하나 — 어느 묶음을, 그 묶음 보스 중 **무엇을** 잡는가.
+ *
+ * ★ 판마다 보스 집합이 다르다(`라온` 의 `하림 하흉 노유 2인` · `하대 하카 익세 2인` …). 그래서 보스는
+ *   판 공통 한 벌이 아니라 **판마다** 싣는다. 화면에서 보스 하나를 끄면 그 보스를 가진 판마다 빠진 채로 온다.
+ * ★ `bossDifficultyIds` 는 그 묶음 보스의 **부분집합**이어야 한다(아니면 400). 잡히는 순서는 보낸 순서가
+ *   아니라 **그 묶음의 순서**다.
+ */
+export interface RunSequenceRound {
+  readonly bundleId: string;
+  /** 1~`RUN_SEQUENCE_MAX_ROUND_BOSSES` 개, 중복 없음. 생략 경로("전부")는 없다 — 언제나 명시한다. */
+  readonly bossDifficultyIds: readonly string[];
+}
+
+/**
+ * 요청 본문. `rounds` 의 순서가 곧 잡히는 순서다(i 번째 판 = (i-1) 번째 판이 끝나는 시각).
+ *
+ * ⚠️ 예전 모양(`bundleIds` + 공통 `bossDifficultyIds`)은 받지 않는다 — `bundleIds` 가 있고 `rounds` 가 없으면 400
+ *    "화면이 예전 버전입니다. 새로고침한 뒤 다시 눌러 주세요."(그 화면을 연 채인 탭).
+ */
 export interface RunSequenceBody {
   readonly scheduledAt: string;
-  readonly bundleIds: readonly string[];
   /**
-   * 갈 보스(그룹 공통 보스의 부분집합). **생략 = 묶음마다 보스 전부.** 묶음마다 이 집합에 든 보스만
-   * 그 묶음의 순서대로 잡는다. 묶음에 없는 보스가 섞여 있으면 400.
+   * 1~`RUN_SEQUENCE_MAX_BUNDLES` 판, 같은 묶음 두 번 금지. **모두 한 파티의 묶음**이어야 한다 — 섞이면 400
+   * "한 번에 잡는 판은 모두 같은 파티의 묶음이어야 합니다."(모든 판의 구성원 확인 뒤에 판정한다).
    */
-  readonly bossDifficultyIds?: readonly string[];
+  readonly rounds: readonly RunSequenceRound[];
   /**
-   * 갈 사람(그룹 공통 구성원의 부분집합). **생략 = 지금 구성원 전원.** 서버가 계획 시점의 구성원과
-   * 교집합으로 참여자 · 1/n 분모를 정한다. 구성원이 아닌 사람이 섞여 있으면 400.
+   * 갈 사람(파티 구성원의 부분집합 — 한 파티의 판들은 구성원이 같아 판마다 같은 목록을 쓴다).
+   * **생략 = 지금 구성원 전원.** 서버가 판마다 계획 시점의 구성원과 교집합으로 참여자 · 1/n 분모를 정한다.
+   * 구성원이 아닌 사람이 섞여 있으면 400.
    */
   readonly participantPersonIds?: readonly string[];
 }
