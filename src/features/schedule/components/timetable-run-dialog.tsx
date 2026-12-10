@@ -1,6 +1,11 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  hashKey,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { CalendarPlus, TriangleAlert, Users } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -9,7 +14,6 @@ import {
   BossIcon,
   MemberFace,
   MyCharacterMark,
-  PartyOption,
   PartyOptionGrid,
   SeatNumber,
   type PartyOptionData,
@@ -73,6 +77,7 @@ import {
   fixedSlotInstant,
   fixedSlotTimeOf,
 } from "../lib/fixed-slot";
+import { groupBundles, type BundleListEntry } from "../lib/bundle-groups";
 import type { DayRow } from "../lib/overlay-layout";
 import {
   DEFAULT_DURATION_MINUTES,
@@ -228,29 +233,29 @@ function bundleEnd(
   return new Date(startsAt.getTime() + totalMinutes * 60_000);
 }
 
-/** 여러 묶음 연달아 — 묶음 하나의 **예상** 구간. */
+/** 묶음 그룹 — 판 하나의 **예상** 구간. */
 interface SequencePreviewRow {
   readonly bundleId: string;
-  readonly name: string;
   readonly startsAt: Date;
   readonly endsAt: Date;
   /** 보스마다의 예상 시작 — 주차는 보스 **시작** 시각으로 정해지므로(§1) 주 경계 판정은 이 값을 본다. */
   readonly bossStarts: readonly Date[];
-  /** 보스가 없는 묶음 — 서버가 400 으로 거절하므로 골라져 있으면 잡기를 막는다. */
-  readonly empty: boolean;
 }
 
 /**
- * 고른 묶음들을 **서버(`createRunSequence`)와 같은 규칙**으로 이어 붙인 예상 구간. 묶음마다
- * 보스 = 그 묶음 전부 · 참여자 = 구성원 전원(`memberBossMinutes` 의 키 — 서버 빌더가 떠나지 않은
- * 구성원 전원을 싣는다) · 본인 = 그 묶음에서 쓰일 내 캐릭터(`pickRunCharacterId`)의 값 · 분 =
- * 편집 없는 `resolveBossDuration`. i 번째 시작 = (i-1) 번째 끝.
+ * 체크한 판들을 **서버(`createRunSequence`)와 같은 규칙**으로 이어 붙인 예상 구간. 판마다
+ * 보스 = 그 묶음 보스 중 `goingBossIds` 에 든 것(묶음 순서) · 참여자 = `goingPersonIds`(창이 **보내는
+ * 바로 그 목록** — 서버가 판마다 그 목록을 그대로 참가자로 쓴다) · 본인 = 그 판에서 쓰일 내 캐릭터
+ * (`pickRunCharacterId`)의 값 · 남 = 그 판 묶음의 `memberBossMinutes` · 분 = 편집 없는
+ * `resolveBossDuration`. i 번째 시작 = (i-1) 번째 끝.
  * ⚠️ "예상" 이다 — 목록 캐시(60초)가 낡았으면 서버가 읽는 묶음 분 · 사람 값과 다를 수 있고, 저장은
  *    언제나 서버 값이다. 성공 토스트는 서버가 돌려준 구간을 적는다.
  */
 function previewSequence(
   startsAt: Date,
   picked: readonly BundleOptionWire[],
+  goingBossIds: ReadonlySet<string>,
+  goingPersonIds: readonly string[],
   characters: readonly RunCharacterOption[],
   viewerPersonId: PersonId | null,
 ): readonly SequencePreviewRow[] {
@@ -265,43 +270,40 @@ function previewSequence(
     const myMinutes =
       characters.find((entry) => entry.characterId === myCharacterId)
         ?.bossMinutes ?? null;
-    const participants: DurationParticipants = Object.entries(
-      bundle.memberBossMinutes,
-    ).map(([personId, minutes]) =>
-      personId === viewerPersonId ? myMinutes : minutes,
+    const participants: DurationParticipants = goingPersonIds.map(
+      (personId) =>
+        personId === viewerPersonId
+          ? myMinutes
+          : (bundle.memberBossMinutes[personId] ?? null),
     );
-    const end = bundleEnd(
-      cursor,
-      bundle.bosses,
-      NO_DURATION_EDITS,
-      participants,
+    const bosses = bundle.bosses.filter((boss) =>
+      goingBossIds.has(boss.bossDifficultyId),
     );
-    const endsAt = end ?? cursor;
+    const endsAt =
+      bundleEnd(cursor, bosses, NO_DURATION_EDITS, participants) ?? cursor;
     rows.push({
       bundleId: bundle.bundleId,
-      name: bundle.name,
       startsAt: cursor,
       endsAt,
       bossStarts: cumulativeStarts(
         cursor,
-        bundle.bosses,
+        bosses,
         NO_DURATION_EDITS,
         participants,
       ),
-      empty: bundle.bosses.length === 0,
     });
     cursor = endsAt;
   }
   return rows;
 }
 
-/** 주 경계 안내 문장 — 단건 · 연달아가 같은 글자를 쓴다. */
+/** 주 경계 안내 문장 — 단건 · 그룹이 같은 글자를 쓴다. */
 const CROSS_WEEK_NOTE =
   "목 00:00 뒤에 시작하는 보스는 다음 주 일정·결정석으로 잡힙니다.";
 
 /**
  * 보스 시작 시각 중 하나라도 `startsAt` 과 **다른 주차**인가(= 목 00:00 을 넘겨 다음 주 일정 · 결정석이
- * 되는 보스가 있는가). 단건 확인 단계와 연달아 footer 가 이 함수 하나를 부른다.
+ * 되는 보스가 있는가). 단건 상세와 그룹 상세가 이 함수 하나를 부른다.
  * ★ 끝 시각이 아니라 **시작 시각**으로 본다 — 주차는 런의 시작으로 정해진다(§1). 수 23:40 에 시작해
  *   00:10 에 끝나는 보스는 이번 주다.
  */
@@ -311,7 +313,7 @@ function startsCrossWeek(startsAt: Date, bossStarts: readonly Date[]): boolean {
 }
 
 /**
- * 쓰기가 끝난 뒤(성공 · 실패 모두) 무효화할 주차 — 단건 · 연달아가 같은 규칙을 쓴다.
+ * 쓰기가 끝난 뒤(성공 · 실패 모두) 무효화할 주차 — 단건 · 그룹이 같은 규칙을 쓴다.
  *
  * ★ 시작 주 + **실제로 잡힌 런들의 주**. 목 00:00 을 넘겨 잡힌 뒤 보스는 다음 주차 키를 갖는다(§1 —
  *   주차는 런의 시작 시각으로 정해진다). 수 23:40 에 보스 둘이면 뒤 런은 W+1 이다.
@@ -467,17 +469,21 @@ function clockFrom(base: Date, at: Date): string {
  *   소요 시간이 깔릴 수 있었다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * ★ 2026-12-10 — 시작 시각을 **창에서** 바꾸고, 묶음 **여러 개를 한 번에** 잡는다
+ * ★ 2026-12-10 — 시작 시각을 **창에서** 바꾸고, 돌먹 판들은 **카드 하나**로 잡는다
  * ─────────────────────────────────────────────────────────────────────────────
- * 발주: *"돌먹이나 묶음을 한번에 넣는방법. 그리고 일정 추가를 6시 전에 하는 방법 추가좀"*
+ * 발주: *"돌먹이나 묶음을 한번에 넣는방법. 그리고 일정 추가를 6시 전에 하는 방법 추가좀"* →
+ * *"여러묶음 이러지말고 그냥 한 묶음은 한 뭉탱이로 보여주라니까? (…) 1묶음 1 카드. 누르면 상세정보로"*
  *
  *   시간 → 격자 축은 18:00~24:30 고정이라(발주자가 정한 모양이다) 칸으로는 18시 전을 누를 수
  *          없다. 그래서 위 "누른 칸이 시작 시각이다" 는 **초기값**으로 물러났다 — 창 맨 위의
  *          요일 · 시작 시각이 실제 값이고, 안 건드리면 누른 칸 그대로다(`editedStartsAt`).
- *   묶음 → "여러 묶음 연달아" 를 켜면 고른 순서대로 앞 묶음이 끝나는 시각에 이어 붙여 한 번에
- *          잡는다(`POST /api/schedule/runs/sequence`). 각 묶음은 **확인 단계에서 아무것도 안
- *          건드리고 잡은 것**과 같아서, 이 모드에는 보스 · 참여자 체크 · 소요 시간 칸 · 고정팟이
- *          없다. 빼거나 고칠 것이 있으면 하나씩 잡는다.
+ *   묶음 → 같은 사람 · 같은 보스인 묶음들(대개 캐릭터만 다른 돌먹 판들)은 목록에서 **카드 한 장**이다
+ *          (`lib/bundle-groups.ts`). 누르면 그룹 상세 — 판 · 보스 · 참여자가 **전부 체크된 채**
+ *          나오고(이미 고정팟인 판만 빠진 채), 끈 것만 빼고 판들을 앞 판이 끝나는 시각에 이어 잡는다
+ *          (`POST /api/schedule/runs/sequence`). 판마다 캐릭터가 달라 분이 다르므로 소요 시간 칸과
+ *          고정팟은 없고, 그 일은 판 줄의 `이 판만 따로 →` 가 여는 단건 상세에서 한다. 그룹이 아닌
+ *          묶음은 예전 단건 상세 그대로다.
+ *          (같은 날 먼저 들인 "여러 묶음 연달아" 스위치 · 다중 체크 목록은 발주자가 거절해 걷어냈다.)
  */
 
 export interface TimetableRunDialogProps {
@@ -509,8 +515,6 @@ const EMPTY_CHARACTERS: readonly RunCharacterOption[] = [];
 const EMPTY_BUNDLES: readonly BundleOptionWire[] = [];
 /** 고른 묶음이 없을 때의 보스 목록. 매 렌더 새 배열을 만들면 하위 memo 가 무효화된다. */
 const EMPTY_BUNDLE_BOSSES: readonly PartyBundleBossWire[] = [];
-/** 연달아 잡기에서 아직 고른 묶음이 없을 때. 공유 상수 — `NO_EXCLUSIONS` 와 같은 근거. */
-const NO_SEQUENCE: readonly string[] = [];
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
@@ -563,6 +567,92 @@ function bundleSubtitle(bundle: BundleOptionWire): string | null {
 }
 
 /**
+ * 묶음 하나에서 **내가 데려갈 캐릭터** 표식 재료. 판정 근거는 창 안 `listOptions` 머리말
+ * ("내 캐릭터는 서버가 푼 값") — 단독 카드 · 단건 상세 · 그룹 상세의 판 줄이 이 함수 하나를 쓴다.
+ */
+function bundleMine(bundle: BundleOptionWire): PartyOptionMine {
+  if (bundle.myCharacterName === null) return { member: null, assigned: false };
+  return {
+    member: bundle.members.find(
+      (member) => member.characterName === bundle.myCharacterName,
+    ) ?? {
+      displayName: bundle.myCharacterName,
+      characterName: bundle.myCharacterName,
+      characterLevel: null,
+      characterClass: null,
+      characterImageUrl: null,
+      isGuest: false,
+    },
+    assigned: bundle.myCharacterAssigned,
+  };
+}
+
+/** 보스 얼굴 줄 재료 — 목록 카드가 읽는 최소 모양. */
+function bossBriefsOf(bundle: BundleOptionWire): PartyOptionData["bosses"] {
+  return bundle.bosses.map((boss) => ({
+    bossDifficultyId: boss.bossDifficultyId,
+    koreanName: boss.koreanName,
+    difficulty: boss.difficulty,
+  }));
+}
+
+/**
+ * **묶음 그룹(돌먹 판들) 카드** 한 장 — `PartyOption` 이 그대로 그린다(형제 컴포넌트를 만들지 않는다;
+ * 근거는 `party-option.tsx` 의 `subtitle` 머리말).
+ * ★ 제목 = 첫 판의 **자동 이름**(보스 줄임말) + `N판`. 판마다 사람이 붙인 이름(`본캐 림흉 돌먹`)이
+ *   다르므로 그중 하나를 제목으로 고르면 나머지 판이 안 보인다 — 같은 보스 집합이라 자동 이름은 같다.
+ * ★ 둘째 줄 = 판마다 **다른 값**인 내 캐릭터 이름(없으면 그 판 이름)을 `·` 로 잇고, 같은 글자는 한 번만
+ *   (2026-12-10 3라운드). 판 이름은 자동 이름끼리면 `림흉 2인 · 림흉 2인` 처럼 똑같아 아무것도 가르지 못한다.
+ *   넘치면 자른다(`PartyOption` 의 `truncate`).
+ * ★ 보스 얼굴은 첫 판의 것이다 — 그룹 열쇠가 같은 보스 집합이라 어느 판이든 같다.
+ * ★ 사람은 **이름만** 넘긴다(캐릭터 칸을 비운 `PartyMemberBrief`, 3라운드). 첫 판 파티의 캐릭터 얼굴 · 캐릭터
+ *   이름은 판마다 다른 값이라 카드 한 장에 적으면 다른 판에서는 거짓이다(그룹 상세의 참여자 줄과 같은 근거).
+ *   그림이 없으면 `PartyOption` 이 실루엣을 그리고, 이름 줄은 `characterFirstName` 이 사람 이름으로 떨어진다.
+ * ★ 내 캐릭터 표식은 **그리지 않는다**(`mine: null`). 판마다 다른 바로 그 값이라 한 장에 하나로 적을
+ *   수 없고, 상세의 판 줄이 판마다 적는다(둘째 줄이 이름만 미리 보여 준다).
+ */
+function groupOption(
+  groupId: string,
+  rounds: readonly BundleOptionWire[],
+): PartyOptionData | null {
+  const first = rounds[0];
+  if (first === undefined) return null;
+  const roundLabels = [
+    ...new Set(rounds.map((round) => round.myCharacterName ?? round.name)),
+  ];
+  return {
+    partyId: groupId,
+    name: `${first.autoName} · ${String(rounds.length)}판`,
+    subtitle: roundLabels.join(" · "),
+    memberCount: first.memberCount,
+    members: first.members.map(
+      (member): PartyMemberBrief => ({
+        displayName: member.displayName,
+        characterName: null,
+        characterLevel: null,
+        characterClass: null,
+        characterImageUrl: null,
+        isGuest: member.isGuest,
+      }),
+    ),
+    bosses: bossBriefsOf(first),
+    mine: null,
+  };
+}
+
+/** 목록에서 그룹 하나를 찾는다. 재조회로 그룹이 깨졌으면(판이 1개로 줄었으면) `null`. */
+function findGroup(
+  entries: readonly BundleListEntry[],
+  groupId: string | null,
+): Extract<BundleListEntry, { readonly kind: "group" }> | null {
+  if (groupId === null) return null;
+  for (const entry of entries) {
+    if (entry.kind === "group" && entry.groupId === groupId) return entry;
+  }
+  return null;
+}
+
+/**
  * 제외 집합의 초기값 — **빈 집합이 곧 "전부 선택"**이다(머리말 2026-10-06).
  *
  * 모듈 상수 하나를 공유한다. `useState(new Set())` 처럼 호출부에서 만들면 리셋할 때마다
@@ -607,13 +697,18 @@ export function TimetableRunDialog({
   const [pickedBundleId, setPickedBundleId] = useState<string | null>(null);
 
   /*
-    ── 여러 묶음 연달아 (2026-12-10) ─────────────────────────────────────────────
-    ★ 고른 **순서**가 곧 잡히는 순서라 집합이 아니라 배열이다. 하나를 빼면 뒤 번호가 당겨진다
-      (번호는 "몇 번째로 잡히나" 이지 묶음의 관리 번호가 아니다 — 저장되지 않는다).
+    ── 묶음 그룹(돌먹 판들) 카드 (2026-12-10) ─────────────────────────────────────
+    ★ 고른 **그룹 카드**의 열쇠(`groupBundles` 의 `groupId`). `pickedBundleId` 와 동시에 서지 않는다 —
+      고르는 함수가 서로를 비운다.
+    ★ 판도 **빼기만 담는다**(아래 보스 · 파티원 제외 집합과 같은 규칙). 빈 집합 = 전 판이라, 재조회로 판이
+      늘어도 초기값을 다시 심을 필요가 없다. 보스 · 파티원 체크는 단건 상세와 **같은 두 집합**을 쓴다 —
+      상세는 한 번에 하나만 열리고, 고를 때마다 비운다.
+    ★ 예외 하나 — **이미 고정팟인 판은 처음 열 때 빼 둔다**(2026-12-10 2라운드, `pickGroup`). 매주 자동으로
+      잡히는 판을 그대로 두면 같은 주에 두 벌이 생긴다. 사용자가 다시 켜면 켜진 채다(처음 한 번만 심는다).
   */
-  const [sequenceMode, setSequenceMode] = useState(false);
-  const [sequenceIds, setSequenceIds] =
-    useState<readonly string[]>(NO_SEQUENCE);
+  const [pickedGroupId, setPickedGroupId] = useState<string | null>(null);
+  const [excludedRoundIds, setExcludedRoundIds] =
+    useState<ReadonlySet<string>>(NO_EXCLUSIONS);
 
   /*
     ★ **빼기만 담는다**(머리말 2026-10-06). 비어 있는 집합이 곧 "보스 전부 · 파티원
@@ -722,6 +817,8 @@ export function TimetableRunDialog({
   });
 
   const bundles = bundlesQuery.data ?? EMPTY_BUNDLES;
+  /** 목록 카드 — 같은 사람 · 같은 보스인 묶음들은 한 장(`lib/bundle-groups.ts`), 나머지는 예전 그대로 한 장씩. */
+  const listEntries = useMemo(() => groupBundles(bundles), [bundles]);
 
   /**
    * 파티 목록 — **얼굴 재료**로만 쓴다(게스트 얼굴 메우기 + 초상화 캐시).
@@ -755,7 +852,51 @@ export function TimetableRunDialog({
   */
   const pickedBundle =
     bundles.find((bundle) => bundle.bundleId === pickedBundleId) ?? null;
-  const pickedPartyId = pickedBundle?.partyId ?? null;
+  /*
+    ★ 고른 그룹 카드. 재조회로 그룹이 깨지면(판이 보관돼 1개가 됐거나 구성원이 바뀌어 열쇠가 달라지면)
+      `null` 이 되어 목록으로 돌아간다 — 깨진 그룹의 판을 화면이 계속 "같은 사람 · 같은 보스" 라고 말하지 않게.
+    ★ 단건이 서 있으면 그룹은 보지 않는다(고르는 함수가 서로를 비우므로 보통은 둘 다 서지 않는다).
+  */
+  const pickedGroup =
+    pickedBundle === null ? findGroup(listEntries, pickedGroupId) : null;
+  /*
+    ★ **깨진 그룹의 선택은 지운다**(2026-12-10 2라운드). 깨진 뒤에도 id 가 남아 있으면, 재조회로 같은 열쇠가
+      다시 생기는 순간 목록을 보던 사람 앞에 그룹 상세가 **저절로** 다시 열리고 옛 제외(판 · 보스 · 사람)가
+      붙는다.
+    ★ 판정은 **묶음 목록 캐시가 바뀌는 순간**에 한다 — 쿼리 캐시 구독(외부 저장소와의 동기화)의 콜백이다.
+      effect 본문에서 곧바로 setState 하면 린트(`react-hooks/set-state-in-effect`)가 막고(실측: error), 렌더 중
+      setState 는 하지 않는다. 깨진 그 렌더부터는 `pickedGroup === null` 이라 어차피 목록이 그려지므로, 여기서
+      지우는 것은 "다시 생겼을 때 저절로 열리는" 것을 막는 일이다.
+    ★ 단건이 서 있으면 `pickedGroupId` 는 이미 `null` 이라(`pickBundle`) 구독하지 않는다 — 제외 집합은 단건
+      상세와 같은 것이라, 단건을 보는 중에 비우면 그 체크가 날아간다.
+    ★ 실패 문장은 지우지 않는다(목록 footer 가 그 요청의 실패를 남겨 보여 준다).
+  */
+  useEffect(() => {
+    if (pickedGroupId === null) return;
+    const bundlesHash = hashKey(queryKeys.db.party.myBundles());
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      if (event.query.queryHash !== bundlesHash) return;
+      const data = event.query.state.data as
+        | readonly BundleOptionWire[]
+        | undefined;
+      if (data === undefined) return;
+      if (findGroup(groupBundles(data), pickedGroupId) !== null) return;
+      setPickedGroupId(null);
+      setExcludedRoundIds(NO_EXCLUSIONS);
+      setExcludedBossIds(NO_EXCLUSIONS);
+      setExcludedPersonIds(NO_EXCLUSIONS);
+    });
+  }, [pickedGroupId, queryClient]);
+  const groupRounds = pickedGroup?.bundles ?? EMPTY_BUNDLES;
+  /** 그룹 상세의 기준 판 — 보스 목록 순서 · 참여자 조회 · 얼굴 재료를 여기서 읽는다(그룹 열쇠상 어느 판이든 같다). */
+  const groupLead = groupRounds[0] ?? null;
+  /*
+    참여자 조회의 파티. 그룹이면 **첫 판의 파티**다 — 파티가 달라도 그룹은 같은 사람이므로(열쇠) 한 파티의
+    구성원 목록으로 체크를 받는다. 서버는 판마다 자기 파티 구성원과 다시 맞춰 보고, 어긋나면 그 판 이름을
+    붙여 400 을 준다(`createRunSequence` · `withPlanParticipants`).
+  */
+  const pickedPartyId = pickedBundle?.partyId ?? groupLead?.partyId ?? null;
 
   const membersQuery = useQuery({
     ...dbQueryOptions(queryKeys.db.party.members(pickedPartyId ?? "none")),
@@ -793,27 +934,21 @@ export function TimetableRunDialog({
       같은 줄을 찾아 쓰고, 못 찾으면 이름만 담은 최소 brief 를 만든다 — 실루엣은
       오류가 아니라 정상 상태다(§2.1.1).
   */
-  const bundleOptions = useMemo<readonly PartyOptionData[]>(
+  /*
+    ★ 2026-12-10 — 카드는 `listEntries` 를 따른다. 그룹이 아닌 묶음은 아래 모양 그대로 한 장이고(예전과
+      글자 하나 다르지 않다), 그룹은 `groupOption` 한 장이다. 카드의 `partyId` 자리에는 묶음 id 또는
+      그룹 id(`group:` 접두사 — UUID 와 겹치지 않는다)가 들어가고, 누르면 `pickListEntry` 가 가른다.
+    ★ 내 캐릭터 재료(`mine`)는 `bundleMine` 하나가 만든다 — 위 ★ 의 판정이 그 함수 안에 있다.
+  */
+  const listOptions = useMemo<readonly PartyOptionData[]>(
     () =>
-      bundles.map((bundle): PartyOptionData => {
-        const mine: PartyOptionMine | null =
-          bundle.myCharacterName === null
-            ? { member: null, assigned: false }
-            : {
-                member:
-                  bundle.members.find(
-                    (member) => member.characterName === bundle.myCharacterName,
-                  ) ?? {
-                    displayName: bundle.myCharacterName,
-                    characterName: bundle.myCharacterName,
-                    characterLevel: null,
-                    characterClass: null,
-                    characterImageUrl: null,
-                    isGuest: false,
-                  },
-                assigned: bundle.myCharacterAssigned,
-              };
-        return {
+      listEntries.flatMap((entry): PartyOptionData[] => {
+        if (entry.kind === "group") {
+          const option = groupOption(entry.groupId, entry.bundles);
+          return option === null ? [] : [option];
+        }
+        const bundle = entry.bundle;
+        return [{
           partyId: bundle.bundleId,
           name: bundle.name,
           /*
@@ -841,15 +976,11 @@ export function TimetableRunDialog({
           subtitle: bundleSubtitle(bundle),
           memberCount: bundle.memberCount,
           members: bundle.members,
-          bosses: bundle.bosses.map((boss) => ({
-            bossDifficultyId: boss.bossDifficultyId,
-            koreanName: boss.koreanName,
-            difficulty: boss.difficulty,
-          })),
-          mine,
-        };
+          bosses: bossBriefsOf(bundle),
+          mine: bundleMine(bundle),
+        }];
       }),
-    [bundles],
+    [listEntries],
   );
 
   /*
@@ -924,7 +1055,7 @@ export function TimetableRunDialog({
       },
     ) => registerPartyRunBundle(input),
     /*
-      ★ 무효화는 **onSettled** 다(2026-12-10 2라운드 — 연달아 잡기와 같은 규칙). 보스마다 따로
+      ★ 무효화는 **onSettled** 다(2026-12-10 2라운드 — 그룹 등록과 같은 규칙). 보스마다 따로
         INSERT 하므로 실패해도 앞 런은 남을 수 있고, 수 23:40 에 보스 둘이면 뒤 런은 W+1 이다.
         주차는 `settledWeekKeys` 가 정한다(시작 주 + 응답 런들의 주 · 실패면 시작 주 + 다음 주).
       ★ 주차의 기준은 **요청에 실린 값**(`input.scheduledAt`)이다. 누른 칸(prop)이 아니다 —
@@ -1126,45 +1257,101 @@ export function TimetableRunDialog({
   });
 
   /*
-    ── 여러 묶음 연달아 — 고른 순서의 묶음과 예상 구간 ─────────────────────────────
-    ★ 목록에서 사라진 id(그사이 보관됨)는 조용히 빠진다. 보낼 것도 이 목록에서 만든다 — 화면이
-      말한 묶음과 보내는 묶음이 같은 변수여야 한다(위 "실제로 등록될 것" 과 같은 규칙).
+    ── 그룹 상세 — **실제로 등록될 것** (2026-12-10) ──────────────────────────────────
+    단건의 `goingBosses` · `goingMembers` 와 같은 규칙이다: 화면이 그리는 값과 보내는 값이 **같은 변수**다.
+    ★ 판 = 그룹의 판 중 빼지 않은 것, **원래 목록 순서** — 그 순서가 이어 잡히는 순서다.
+    ★ 보스 = 기준 판(`groupLead`)의 보스 중 빼지 않은 것. 판마다 실제 순서는 **그 묶음의 순서**다(서버
+      `run-sequence.ts` 가 묶음 순서로 거른다). 그룹 열쇠가 같은 보스 집합이라 어느 판에나 다 있다.
+    ★ 참여자 = 위 `goingMembers`(기준 판 파티의 구성원 조회 − 뺀 사람). 단건과 같은 목록 · 같은 제외 집합이다.
   */
-  const sequenceBundles = sequenceIds.flatMap((bundleId) => {
-    const bundle = bundles.find((entry) => entry.bundleId === bundleId);
-    return bundle === undefined ? [] : [bundle];
-  });
-  const sequencePreview =
-    editedStartsAt === null
+  const goingRounds = groupRounds.filter(
+    (round) => !excludedRoundIds.has(round.bundleId),
+  );
+  const groupBosses = groupLead?.bosses ?? EMPTY_BUNDLE_BOSSES;
+  const goingGroupBosses = groupBosses.filter(
+    (entry) => !excludedBossIds.has(entry.bossDifficultyId),
+  );
+  /** 그룹으로 잡히는 일정 수 = 판 × 보스(보스 하나 = 런 하나). 버튼과 성공 토스트가 같은 수를 말한다. */
+  const groupRunCount = goingRounds.length * goingGroupBosses.length;
+  /** 참여자 목록(기준 판 파티의 구성원 조회)이 왔는가. 오기 전에는 보낼 사람도, 예상 시각도 없다. */
+  const groupMembersLoaded = membersQuery.data !== undefined;
+  /*
+    ★ **보내는 값 = 그리는 값**(2026-12-10 2라운드). 아래 두 목록이 전송 본문(`submitGroup`)과 예상 시각
+      (`previewSequence`) · 1/n 문장이 읽는 **유일한 변수**다. 예전에는 예상이 묶음 payload 의 구성원을,
+      전송이 구성원 조회를 읽어 두 벌이었다.
+    ★ 보스 순서는 기준 판의 것이지만 서버는 판마다 **그 묶음의 순서**로 거른다(`run-sequence.ts`).
+  */
+  const groupBossIds = goingGroupBosses.map((entry) => entry.bossDifficultyId);
+  const groupPersonIds = goingMembers.map((member) => member.personId);
+  /*
+    예상 구간. 구성원 조회가 오기 전이거나 보스 · 사람을 다 끄면 그리지 않는다 — 판 줄의 시각 자리는 `—` 이고,
+    왜인지는 footer 한 줄(불러오는 중 · 이유)이 말한다.
+  */
+  const groupPreview =
+    editedStartsAt === null ||
+    groupLead === null ||
+    !groupMembersLoaded ||
+    groupBossIds.length === 0 ||
+    groupPersonIds.length === 0
       ? []
       : previewSequence(
           editedStartsAt,
-          sequenceBundles,
+          goingRounds,
+          new Set(groupBossIds),
+          groupPersonIds,
           characters,
           viewerPersonId,
         );
+  const previewByRound = new Map(
+    groupPreview.map((row) => [row.bundleId, row] as const),
+  );
 
+  /*
+    ── 그룹 상세의 등록 — 체크한 판들을 이어서 (`POST /api/schedule/runs/sequence`) ─────────────
+    ★ 보스 · 참여자를 **언제나 명시해서** 보낸다(2026-12-10 2라운드 — 단건과 같다). 생략하면 서버가 판마다
+      계획 시점의 "전부 · 전원" 으로 잡아, 캐시가 낡은 동안 더해진 사람 · 보스가 화면이 말한 "N명 · N건" 밖에서
+      잡힌다(`entry_party_size` 까지 틀린다). 명시하면 잡히는 것은 화면이 말한 것이고, 그사이 빠진 것은 서버의
+      ⊆ 검사가 그 판 이름을 붙인 400 으로 알린다.
+  */
   const createSequence = useMutation({
     mutationFn: (input: {
       readonly scheduledAt: Date;
       readonly bundleIds: readonly string[];
-      /** 보내지 않는다 — 실패했을 때(응답이 없을 때) 무효화할 파티를 알기 위해 들고 간다. */
+      readonly bossDifficultyIds: readonly string[];
+      readonly participantPersonIds: readonly string[];
+      /**
+       * 보내지 않는다 — 무효화할 파티(응답이 없는 실패에서도 알 수 있게 들고 간다). 체크한 판들의 파티 +
+       * **기준 판의 파티**(참여자 체크 목록이 그 파티의 구성원 조회다 — 기준 판을 껐어도 그 목록은 낡는다).
+       */
       readonly partyIds: readonly string[];
+      /**
+       * 보내지 않는다 — 토스트 요약 재료(그룹 제목). 콜백이 렌더 클로저의 `groupLead` 를 읽으면 결과가 올 때
+       * **그때 보고 있는** 그룹(또는 닫힌 창의 마지막 값)을 적는다. 보낸 순간의 이름을 변수에 실어 그것만 읽는다.
+       */
+      readonly summaryName: string;
     }) =>
       registerPartyRunSequence({
         scheduledAt: input.scheduledAt,
         bundleIds: input.bundleIds,
+        bossDifficultyIds: input.bossDifficultyIds,
+        participantPersonIds: input.participantPersonIds,
       }),
     /*
-      ★ **성공 · 실패 모두** 날린다(§2.4 Rule 5). 쓰는 도중 실패하면 앞 묶음은 이미 잡혀 있다 —
+      ★ **성공 · 실패 모두** 날린다(§2.4 Rule 5). 쓰는 도중 실패하면 앞 판은 이미 잡혀 있다 —
         실패라고 무효화를 건너뛰면 시간표가 "아무것도 안 잡혔다" 로 남아 다시 누르게 만든다.
-      ★ 주차는 단건과 같은 `settledWeekKeys` 다 — 연달아 잡다 목 00:00 을 넘으면 뒤 묶음은 다음
+      ★ 주차는 단건과 같은 `settledWeekKeys` 다 — 이어 잡다 목 00:00 을 넘으면 뒤 판은 다음
         주차 키를 갖는다.
       ★ 키를 하나씩 적는다. `runs.list` · `runs.timetable` · `party.mine` 은 서로의 접두사가 아니다
         (§2.4 경고). `party.bundles` 는 `/parties` 묶음 카드의 "잡힌 일정 N건"(`runCount`)이 낡지
         않게 — 단건 경로도 같은 키를 날린다.
-      ⚠️ 소요 시간을 보내지 않으므로 묶음 분은 바뀌지 않는다 — `party.bosses` · `myBundles` 는
-         날리지 않는다(단건 경로는 편집한 분을 저장하기 때문에 날린다).
+      ★ **`myBundles()` · 판 파티들의 `party.members(id)` 도 날린다**(2026-12-10 3라운드). 서버가 "목록을 새로
+        불러와 주세요" 로 거절하는 두 경우(고른 사람이 지금 구성원이 아님 · 고른 보스가 그 판에 없음)는 이 창이
+        들고 있는 두 목록이 낡았다는 뜻인데, 창을 연 채로는 재조회가 일어나지 않아 같은 400 이 되풀이됐다.
+        날리면 ① 그룹 열쇠(사람 · 보스 집합)가 바뀐 경우 구독(`pickedGroupId` effect)이 상세를 닫고 갱신된 카드를
+        보여 주고, ② 안 바뀐 경우 갱신된 구성원으로 체크 목록이 다시 그려져 그대로 다시 잡을 수 있다.
+        성공이어도 날린다 — 단건 `createRun.onSettled` 가 `myBundles` 를 언제나 날리는 것과 맞춘다.
+      ⚠️ 소요 시간을 보내지 않으므로 묶음 분은 바뀌지 않는다 — `party.bosses` 는 날리지 않는다(단건 경로는
+         편집한 분을 저장하기 때문에 날린다).
     */
     onSettled: (registered, _error, input) => {
       const partyIds = new Set<string>([
@@ -1191,7 +1378,15 @@ export function TimetableRunDialog({
         void queryClient.invalidateQueries({
           queryKey: queryKeys.db.party.bundles(partyId),
         });
+        // 위 ★ — 구성원 ⊆ 거절 뒤 이 창이 갱신된 구성원으로 다시 잡을 수 있게(체크 목록의 조회 키).
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.db.party.members(partyId),
+        });
       }
+      // 위 ★ — 이 창이 읽는 목록. 그룹 열쇠가 바뀌었으면 구독이 상세를 닫고 새 카드가 그려진다.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.db.party.myBundles(),
+      });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.db.dashboard.root(),
       });
@@ -1208,29 +1403,32 @@ export function TimetableRunDialog({
     /*
       창을 닫고 **서버가 돌려준** 구간으로 말한다 — 화면의 예상이 아니다(`previewSequence` ⚠️).
       ★ 이미 닫힌 창이면 닫지 않는다(`aliveRef`). 토스트는 그대로다.
-      ★ 묶음별 시각을 `detail` 에 늘어놓지 않는다 — `detail` 은 12px 고정폭 · `break-all` 이라 한글
-        이름이 글자 중간에서 끊긴다. 첫 묶음 이름 · 개수 · 전체 구간 한 문장(14px)이면 충분하고,
-        묶음별 시각은 방금 갱신된 시간표가 보여 준다.
+      ★ 이름은 **보낸 순간의 그룹 제목**(`input.summaryName`)이다 — 단건의 `summaryNames` 와 같은 규칙.
+      ★ 판별 시각을 `detail` 에 늘어놓지 않는다 — `detail` 은 12px 고정폭 · `break-all` 이라 한글
+        이름이 글자 중간에서 끊긴다. 그룹 제목 · 판 수 · 전체 구간 한 문장(14px)이면 충분하고,
+        판별 시각은 방금 갱신된 시간표가 보여 준다.
     */
-    onSuccess: (registered) => {
+    onSuccess: (registered, input) => {
       if (aliveRef.current) onClose();
       const first = registered.bundles[0];
       const last = registered.bundles[registered.bundles.length - 1];
+      const rounds = `${input.summaryName} · ${String(registered.bundles.length)}판`;
       toaster.notify({
         tone: "success",
         title: `일정 ${String(registered.runs.length)}건을 잡았습니다`,
         description:
           first === undefined || last === undefined
-            ? `묶음 ${String(registered.bundles.length)}개를 연달아 잡았습니다.`
-            : `${first.name} 외 ${String(registered.bundles.length - 1)}개 묶음 · ${formatKstFull(first.startsAt)} ~ ${clockFrom(first.startsAt, last.endsAt)}`,
+            ? rounds
+            : `${rounds} · ${formatKstFull(first.startsAt)} ~ ${clockFrom(first.startsAt, last.endsAt)}`,
       });
     },
   });
 
   /*
     ── 다른 일을 시작하면 지난 실패를 지운다 (2026-12-10 2라운드) ─────────────────────
-    ★ 창 안 오류는 **다른 일을 시작하기 전까지만** 유효하다 — 시각 · 요일을 바꾸거나, 묶음을 고르거나
-      빼거나, 모드를 바꾸면 그 문장은 더 이상 지금 화면의 이야기가 아니다(A 의 409 가 B 아래 남는 일).
+    ★ 창 안 오류는 **다른 일을 시작하기 전까지만** 유효하다 — 시각 · 요일을 바꾸거나, 묶음 · 그룹을
+      고르거나, 판 · 보스 · 참여자 체크를 바꾸면 그 문장은 더 이상 지금 화면의 이야기가 아니다
+      (A 의 409 가 B 아래 남는 일).
     ★ 오류 상태일 때만 지운다. 쓰는 중에는 입력이 잠겨 있어 여기 올 일이 없고, 성공 상태를 지울
       이유도 없다.
   */
@@ -1241,13 +1439,45 @@ export function TimetableRunDialog({
     if (createSequence.isError) createSequence.reset();
   };
 
+  /** 단독 카드를 고르거나(`id`) 목록으로 돌아간다(`null`). 그룹 선택도 함께 비운다. */
   const pickBundle = (bundleId: string | null) => {
     clearRunError();
+    clearSequenceError();
     setPickedBundleId(bundleId);
+    setPickedGroupId(null);
+    setExcludedRoundIds(NO_EXCLUSIONS);
     setExcludedBossIds(NO_EXCLUSIONS);
     setExcludedPersonIds(NO_EXCLUSIONS);
     setDurationEdits(NO_DURATION_EDITS);
     setFixed(false);
+  };
+
+  /**
+   * 그룹 카드를 고른다 — 판 · 보스 · 참여자가 **전부 체크된 채**(제외 집합을 비운다) 상세가 열린다.
+   * ★ 예외: **이미 고정팟인 판은 빼 둔 채** 연다(2026-12-10 2라운드). 매주 자동으로 잡히는 판을 또 잡으면 같은
+   *   주에 두 벌이다. 판 줄이 `이미 고정팟 · …` 으로 이유를 말하고, 사용자가 켜면 켜진 채다(여기서 한 번만 심는다).
+   */
+  const pickGroup = (groupId: string) => {
+    clearRunError();
+    clearSequenceError();
+    setPickedBundleId(null);
+    setPickedGroupId(groupId);
+    const fixedRoundIds = (findGroup(listEntries, groupId)?.bundles ?? [])
+      .filter((round) => round.fixedSlot !== null)
+      .map((round) => round.bundleId);
+    setExcludedRoundIds(
+      fixedRoundIds.length === 0 ? NO_EXCLUSIONS : new Set(fixedRoundIds),
+    );
+    setExcludedBossIds(NO_EXCLUSIONS);
+    setExcludedPersonIds(NO_EXCLUSIONS);
+    setDurationEdits(NO_DURATION_EDITS);
+    setFixed(false);
+  };
+
+  /** 목록 카드를 눌렀다 — 카드의 id 가 그룹 id 면 그룹 상세, 아니면 묶음 id 라 단건 상세. */
+  const pickListEntry = (id: string) => {
+    if (findGroup(listEntries, id) !== null) pickGroup(id);
+    else pickBundle(id);
   };
 
   if (!open) return null;
@@ -1273,7 +1503,7 @@ export function TimetableRunDialog({
     characterId !== null &&
     !createRun.isPending;
 
-  /** 둘 중 어느 쪽이든 쓰는 중이면 시각 · 모드 · 체크를 막는다 — 보낸 값과 화면이 갈라지지 않게. */
+  /** 둘 중 어느 쪽이든 쓰는 중이면 시각 · 체크 · 목록을 막는다 — 보낸 값과 화면이 갈라지지 않게. */
   const busy = createRun.isPending || createSequence.isPending;
 
   /*
@@ -1288,52 +1518,77 @@ export function TimetableRunDialog({
   const charactersLoading =
     viewerPersonId !== null && charactersQuery.isPending;
 
-  /** 고른 묶음 중 보스가 없는 것 — 서버가 400 으로 거절하므로 버튼을 끄고 이유를 말한다. */
-  const emptySequenceBundle =
-    sequenceBundles.find((bundle) => bundle.bosses.length === 0) ?? null;
-  /** 상한에 닿았다 — 남은 줄은 눌러도 들어가지 않으므로 막고 이유를 말한다. */
-  const sequenceFull = sequenceBundles.length >= RUN_SEQUENCE_MAX_BUNDLES;
-
   /*
-    ── 여러 묶음 연달아 — 누를 수 있는가 ─────────────────────────────────────────
-    ★ 캐릭터 목록이 와야 누른다. 서버가 캐릭터를 직접 정하지만(보내지 않는다), 미리보기의 내 몫
-      배율이 그 목록에서 나오고, 목록이 비었으면 서버가 어차피 400 으로 거절한다(아래 경고가 먼저 말한다).
+    ── 그룹 상세 — 누를 수 있는가 · 못 누르면 왜인가 ────────────────────────────────
+    ★ 판 · 보스 · 참여자 중 하나라도 0 이면 못 누른다(단건과 같은 규칙 — 발주 2026-10-06 §3). 서버도
+      400 으로 막지만, 버튼을 눌러 왕복을 돌고 나서야 듣는 말과 누르기 전에 화면이 하는 말은 다르다.
+    ★ 참여자 목록(기준 판 파티의 구성원 조회)이 와야 누른다 — 단건과 같다. 보낼 사람 목록
+      (`groupPersonIds`)이 그 조회에서 나온다.
+    ★ 캐릭터 목록이 와야 누른다. 서버가 판마다 캐릭터를 직접 정하지만(보내지 않는다), 미리보기의 내 몫
+      배율이 그 목록에서 나오고, 목록이 비었으면 서버가 어차피 400 으로 거절한다(본문 경고가 먼저 말한다).
   */
-  const canSubmitSequence =
-    sequenceMode &&
+  const canSubmitGroup =
+    groupLead !== null &&
     editedStartsAt !== null &&
-    sequenceBundles.length >= RUN_SEQUENCE_MIN_BUNDLES &&
-    sequenceBundles.length <= RUN_SEQUENCE_MAX_BUNDLES &&
-    emptySequenceBundle === null &&
+    goingRounds.length >= RUN_SEQUENCE_MIN_BUNDLES &&
+    goingRounds.length <= RUN_SEQUENCE_MAX_BUNDLES &&
+    goingGroupBosses.length > 0 &&
+    groupMembersLoaded &&
+    goingMembers.length > 0 &&
     charactersLoaded &&
     characters.length > 0 &&
     !busy;
+  /**
+   * 버튼이 꺼진 **이유** 한 줄(footer, 버튼 바로 위). 고르는 사람이 고칠 수 있는 것만 말한다 — 시각 형식은
+   * 그 칸 아래가, 목록 실패 · 캐릭터 없음은 본문의 자기 자리가 말한다(같은 문장을 두 번 쓰지 않는다).
+   */
+  const groupBlockReason: string | null =
+    groupLead === null
+      ? null
+      : goingRounds.length === 0
+        ? "잡을 판을 하나 이상 체크해 주세요."
+        : goingRounds.length > RUN_SEQUENCE_MAX_BUNDLES
+          ? `한 번에 ${String(RUN_SEQUENCE_MAX_BUNDLES)}판까지 잡을 수 있습니다. ${String(goingRounds.length - RUN_SEQUENCE_MAX_BUNDLES)}판을 빼 주세요.`
+          : goingGroupBosses.length === 0
+            ? "갈 보스를 하나 이상 체크해 주세요. 하나도 없으면 잡을 일정이 없습니다."
+            : groupMembersLoaded && goingMembers.length === 0
+              ? "갈 파티원을 한 명 이상 체크해 주세요. 아무도 안 가면 결정석을 나눌 사람이 없습니다."
+              : null;
+  /** 아직 오는 중이라 꺼져 있다 — 이유 없이 꺼진 버튼으로 두지 않는다. */
+  const groupWaitingText: string | null =
+    groupLead === null
+      ? null
+      : membersQuery.isPending
+        ? "참여자 목록을 불러오는 중…"
+        : charactersLoading
+          ? "캐릭터 목록을 불러오는 중…"
+          : null;
 
-  const submitSequence = () => {
-    if (!canSubmitSequence) return;
+  /*
+    ★ 겹침은 여기서도 막지 않는다(아래 단건 `submit` 머리말과 같은 근거 — 경계는 서버다). 판 하나가 409 면
+      서버가 그 판 이름을 붙여 거절하고, 계획 단계라면 아무 판도 잡히지 않는다(`createRunSequence`).
+  */
+  const submitGroup = () => {
+    if (!canSubmitGroup || editedStartsAt === null || groupLead === null) return;
     createSequence.mutate({
       scheduledAt: editedStartsAt,
-      bundleIds: sequenceBundles.map((bundle) => bundle.bundleId),
-      partyIds: sequenceBundles.map((bundle) => bundle.partyId),
+      bundleIds: goingRounds.map((round) => round.bundleId),
+      // 언제나 명시한다 — 위 `createSequence` 머리말 ★. 예상 시각이 읽은 그 변수 그대로다.
+      bossDifficultyIds: groupBossIds,
+      /*
+        ★ 1/n 의 분모는 **체크한 인원**이다(단건 `submit` 의 `entryPartySize` 머리말). 서버가 판마다
+          `구성원 ∩ 이 목록` 의 수를 `entryPartySize` 로 쓴다(`withPlanParticipants`) — 이 목록에 지금
+          구성원이 아닌 사람이 있으면 그 판 이름으로 400 이다.
+      */
+      participantPersonIds: groupPersonIds,
+      partyIds: [
+        ...new Set([
+          groupLead.partyId,
+          ...goingRounds.map((round) => round.partyId),
+        ]),
+      ],
+      summaryName: groupLead.autoName,
     });
-  };
-
-  /**
-   * 묶음 하나를 연달아 목록에 넣거나 뺀다.
-   * ★ 기준은 **살아 있는 묶음**(`sequenceBundles`)이다 — 그사이 보관돼 목록에서 사라진 id 가
-   *   상한을 차지하거나 번호를 건너뛰게(1, 3) 하지 않도록, 누를 때마다 그런 id 를 걸러 낸다.
-   * ★ 상한이면 새로 넣지 않는다. 목록이 남은 줄을 막고 이유를 말하므로 조용한 무시가 아니다.
-   */
-  const toggleSequence = (bundleId: string) => {
-    clearSequenceError();
-    const live = sequenceBundles.map((bundle) => bundle.bundleId);
-    setSequenceIds(
-      live.includes(bundleId)
-        ? live.filter((id) => id !== bundleId)
-        : live.length >= RUN_SEQUENCE_MAX_BUNDLES
-          ? live
-          : [...live, bundleId],
-    );
   };
 
   /*
@@ -1486,15 +1741,15 @@ export function TimetableRunDialog({
         ? "다음 주 일정"
         : "다른 주 일정";
 
-  /** 연달아 잡기의 전체 구간(예상). 고른 묶음이 없으면 `null`. */
-  const sequenceFirst = sequencePreview[0] ?? null;
-  const sequenceLast = sequencePreview[sequencePreview.length - 1] ?? null;
+  /** 그룹의 전체 구간(예상). 체크한 판이 없거나 시각 형식이 틀리면 `null`. */
+  const groupFirst = groupPreview[0] ?? null;
+  const groupLast = groupPreview[groupPreview.length - 1] ?? null;
   // 주 경계 문장 — 단건 확인 단계와 **같은 함수**(`startsCrossWeek`, 보스 시작 시각 기준)다.
-  const sequenceCrossesWeek =
-    sequenceFirst !== null &&
+  const groupCrossesWeek =
+    groupFirst !== null &&
     startsCrossWeek(
-      sequenceFirst.startsAt,
-      sequencePreview.flatMap((row) => row.bossStarts),
+      groupFirst.startsAt,
+      groupPreview.flatMap((row) => row.bossStarts),
     );
   const singleCrossesWeek =
     editedStartsAt !== null &&
@@ -1518,117 +1773,95 @@ export function TimetableRunDialog({
           설명만 옛 시각으로 남는다.
       */
       footer={
-        pickedBundle === null && sequenceMode ? (
+        groupLead !== null ? (
           /*
-            ── 여러 묶음 연달아 — 실패 · 예상 구간 · 버튼 ──────────────────────────
-            ★ 실패와 예상이 **버튼 바로 위**다. 본문은 묶음 목록으로 길어 스크롤되므로, 거기 두면
-              버튼을 누른 사람 눈에 실패가 안 보일 수 있다.
+            ── 그룹 상세 — 실패 · 꺼진 이유 · 버튼 (2026-12-10) ───────────────────────
+            ★ 실패와 이유가 **버튼 바로 위**다(단건과 같은 자리). 본문은 판 · 보스 · 참여자 목록으로 길어
+              스크롤되므로, 거기 두면 버튼을 누른 사람 눈에 실패가 안 보일 수 있다.
           */
           <div className="flex flex-col gap-3">
             {/*
-              ★ 실패 · 예상 · 이유를 **한 덩어리로 묶어 높이를 막는다**(2026-12-10 3라운드). footer 는
-                줄지 않는 칸(`shrink-0`)이라, 오류 + 예상 10줄 + 이유가 쌓이면 작은 화면에서 본문(시각 칸 ·
-                목록)이 0px 이 된다. 덩어리만 스크롤하고 **버튼 줄은 그 밖**이라 언제나 보인다.
-                `dvh` 는 창 자신(`max-h-[92dvh]`)과 같은 단위다 — 모바일 주소창에 흔들리지 않는다.
+              ★ 실패 · 이유를 **한 덩어리로 묶어 높이를 막는다**. footer 는 줄지 않는 칸(`shrink-0`)이라, 긴
+                서버 문장과 이유가 쌓이면 작은 화면에서 본문(시각 칸 · 판 목록)이 0px 이 된다. 덩어리만
+                스크롤하고 **버튼 줄은 그 밖**이라 언제나 보인다. `dvh` 는 창 자신(`max-h-[92dvh]`)과 같은
+                단위다 — 모바일 주소창에 흔들리지 않는다.
             */}
             {createSequence.error === null &&
-            sequenceFirst === null &&
-            emptySequenceBundle === null &&
-            !charactersLoading ? null : (
+            groupBlockReason === null &&
+            groupWaitingText === null ? null : (
               <div className="flex max-h-[40dvh] flex-col gap-3 overflow-y-auto">
                 {createSequence.error === null ? null : (
                   <ErrorState
                     title="일정을 잡지 못했습니다"
-                    // 서버 문장(어느 묶음에서 왜 · 몇 개가 잡혔는지)은 읽으라고 있는 것이라 14px 이다.
+                    // 서버 문장(어느 판에서 왜 · 몇 판이 잡혔는지)은 읽으라고 있는 것이라 14px 이다.
                     description={createSequence.error.message}
                     className="py-4"
                   />
                 )}
-                {sequenceFirst === null || sequenceLast === null ? null : (
-                  <section
-                    aria-label="연달아 잡을 순서와 예상 시각"
-                    className="flex flex-col gap-1.5"
-                  >
-                    <ol className="flex flex-col gap-1">
-                      {sequencePreview.map((row, index) => (
-                        <li
-                          key={row.bundleId}
-                          className="flex items-baseline gap-2 text-body-sm"
-                        >
-                          <span className="w-6 shrink-0 text-right tabular-nums text-ink-muted">
-                            {index + 1}.
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-ink">
-                            {row.name}
-                          </span>
-                          <span className="shrink-0 tabular-nums text-ink-muted">
-                            {clockFrom(sequenceFirst.startsAt, row.startsAt)}~
-                            {clockFrom(sequenceFirst.startsAt, row.endsAt)}
-                          </span>
-                        </li>
-                      ))}
-                    </ol>
-                    <HelperText>
-                      예상 · 전체{" "}
-                      <strong className="font-semibold tabular-nums text-ink">
-                        {formatKst(sequenceFirst.startsAt, "HH:mm")}~
-                        {clockFrom(sequenceFirst.startsAt, sequenceLast.endsAt)}
-                      </strong>
-                      . 묶음에 정해 둔 분, 없으면 구성원 전원의 배율로 계산합니다.
-                      {sequenceCrossesWeek ? ` ${CROSS_WEEK_NOTE}` : null}
-                    </HelperText>
-                  </section>
+                {groupBlockReason === null ? null : (
+                  <HelperText tone="error">{groupBlockReason}</HelperText>
                 )}
-                {/*
-                  보스 없는 묶음이 골라져 있으면(고른 뒤 재조회로 비었을 때) 버튼이 꺼진 이유를 버튼 바로 위에서
-                  말한다 — 서버 400 을 기다리게 하지 않는다. 목록에서 그 줄을 누르면 빠진다.
-                */}
-                {emptySequenceBundle === null ? null : (
-                  <HelperText tone="error">
-                    {emptySequenceBundle.name} 묶음에 보스가 없어 잡을 수 없습니다.
-                    목록에서 그 묶음을 빼 주세요.
-                  </HelperText>
+                {groupWaitingText === null ? null : (
+                  <HelperText role="status">{groupWaitingText}</HelperText>
                 )}
-                {/*
-                  캐릭터 목록이 오기 전에는 버튼이 꺼져 있다(미리보기의 내 몫 배율 재료). 이유 없이 꺼진
-                  버튼으로 두지 않는다 — 실패 · 빈 목록은 본문 모드 설명 아래가 말한다.
-                */}
-                {charactersLoading ? (
-                  <HelperText role="status">캐릭터 목록을 불러오는 중…</HelperText>
-                ) : null}
               </div>
             )}
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button onClick={submitSequence} disabled={!canSubmitSequence}>
+              {/* 쓰는 중에는 못 누른다 — 단건 "다른 묶음" 과 같은 근거(그 요청의 실패가 창 어디에도 안 보이게 된다). */}
+              <Button
+                variant="ghost"
+                disabled={busy}
+                onClick={() => pickBundle(null)}
+              >
+                다른 묶음
+              </Button>
+              <Button onClick={submitGroup} disabled={!canSubmitGroup}>
                 <CalendarPlus aria-hidden size={16} />
+                {/*
+                  ★ 버튼이 **몇 건이 잡히는지** 말한다 — 체크한 판 × 체크한 보스. 성공 토스트("일정 N건을
+                    잡았습니다")와 같은 수이고, 체크를 끄면 바로 줄어든다. 0 건이면 숫자를 말하지 않는다 —
+                    이유는 바로 위 한 줄이 말하고, 버튼은 어차피 꺼져 있다.
+                */}
                 {createSequence.isPending
                   ? "잡는 중…"
-                  : `묶음 ${String(sequenceBundles.length)}개 연달아 잡기`}
+                  : groupRunCount === 0
+                    ? "이 판들로 잡기"
+                    : `일정 ${String(groupRunCount)}건 잡기`}
               </Button>
             </div>
           </div>
         ) : pickedBundle === null ? (
           /*
             쓰는 중에는 "다른 묶음" 이 막혀 있어 보통은 여기 올 수 없다. 그래도 그사이 재조회로 고른 묶음이
-            목록에서 사라지면(보관) 확인 단계가 닫힌다 — 그 요청의 실패가 어디에도 안 보이지 않게 남긴다.
+            목록에서 사라지거나(보관) 그룹이 깨지면(판이 1개로 줄거나 구성원이 바뀌면) 상세가 닫힌다 — 그
+            요청의 실패가 어디에도 안 보이지 않게 남긴다.
           */
-          createRun.error === null ? null : (
-            <div className="max-h-[40dvh] overflow-y-auto">
-              <ErrorState
-                title="일정을 잡지 못했습니다"
-                description={createRun.error.message}
-                className="py-4"
-              />
+          createRun.error === null && createSequence.error === null ? null : (
+            <div className="flex max-h-[40dvh] flex-col gap-3 overflow-y-auto">
+              {createRun.error === null ? null : (
+                <ErrorState
+                  title="일정을 잡지 못했습니다"
+                  description={createRun.error.message}
+                  className="py-4"
+                />
+              )}
+              {createSequence.error === null ? null : (
+                <ErrorState
+                  title="일정을 잡지 못했습니다"
+                  description={createSequence.error.message}
+                  className="py-4"
+                />
+              )}
             </div>
           )
         ) : (
           <div className="flex flex-col gap-3">
             {/*
-              ★ 실패가 **버튼 바로 위**다(2026-12-10 2라운드 — 연달아와 같은 자리). 확인 단계 본문은 보스 ·
+              ★ 실패가 **버튼 바로 위**다(2026-12-10 2라운드 — 그룹 상세와 같은 자리). 확인 단계 본문은 보스 ·
                 참여자 목록으로 길어 스크롤되므로, 맨 아래에 두면 누른 사람 눈에 실패가 안 보일 수 있다.
               ★ `detail`(12px mono) 이 아니라 `description`(14px) — 서버 문장("… 12/16 21:00 흑련 — 다른
                 시각으로 잡거나 …")은 읽고 행동하라는 문장이라 §4 의 14px 하한이다.
-              ★ 높이는 연달아와 같이 `max-h-[40dvh]` 로 막고 버튼 줄은 그 밖이다(본문이 0px 이 되지 않게).
+              ★ 높이는 그룹 상세와 같이 `max-h-[40dvh]` 로 막고 버튼 줄은 그 밖이다(본문이 0px 이 되지 않게).
             */}
             {createRun.error === null ? null : (
               <div className="max-h-[40dvh] overflow-y-auto">
@@ -1674,7 +1907,7 @@ export function TimetableRunDialog({
       <div className="flex flex-col gap-4">
         {/*
           ── 시작 요일 · 시각 (2026-12-10) ─────────────────────────────────────────
-          ★ **모든 단계에서 보인다**(목록 · 확인 · 연달아). 묶음을 고른 뒤에야 시각을 바꿀 수 있으면
+          ★ **모든 단계에서 보인다**(목록 · 단건 상세 · 그룹 상세). 묶음을 고른 뒤에야 시각을 바꿀 수 있으면
             "몇 시에 잡히나" 를 고르기 전에 볼 수 없다.
           ★ 모양과 헬퍼는 상세 창의 `시각 옮기기` 와 같다(요일 `<select>` + `type="time"` ·
             `minutesFromTimeText` · `kstMoment`). 간격은 격자 스냅과 같은 10분(`step` 은 초 단위).
@@ -1749,80 +1982,155 @@ export function TimetableRunDialog({
           )}
         </section>
 
-        {pickedBundle === null ? (
+        {groupLead !== null ? (
           <>
             {/*
-              ── 여러 묶음 연달아 (2026-12-10) ───────────────────────────────────
-              ★ 끄면(기본) 목록은 예전과 같다 — 줄을 누르면 확인 단계로 간다.
-              ★ 묶음이 2개 미만이면 켤 이유가 없어 스위치 자체를 그리지 않는다(켜진 뒤 목록이
-                줄었으면 끌 수 있게 남긴다).
-              ★ 켜고 끌 때 고른 것과 지난 실패를 비운다 — 다른 일을 시작한 것이다.
+              ── 그룹 상세 (2026-12-10) ──────────────────────────────────────────────
+              발주: *"그걸 누르면 그 안에서 기본으로 전체 선택 + 체크박스 처럼 되어있게"*. 판 · 보스 · 참여자가
+              **전부 체크된 채** 열리고(제외 집합이 비어 있다), 끈 것만 빠진다. 단건 상세와 같은 자리 · 같은
+              줄 모양(`CHECK_ROW`)이다.
+              ★ 소요 시간 칸과 고정팟이 **없다.** 판마다 캐릭터가 달라 같은 보스도 분이 다르고(칸 하나로 고칠 수
+                없다), 고정팟은 묶음 하나에 거는 규칙이다. 그 일은 판 줄의 `이 판만 따로 →` 가 여는 **단건 상세**
+                에서 한다(2026-12-10 2라운드) — 그룹에 든 묶음도 단건 상세로 갈 길이 있어야 한다.
             */}
-            {bundleOptions.length < RUN_SEQUENCE_MIN_BUNDLES &&
-            !sequenceMode ? null : (
-              <section className="flex flex-col gap-1.5">
-                <Checkbox
-                  checked={sequenceMode}
-                  disabled={busy}
-                  onChange={(event) => {
-                    clearRunError();
-                    clearSequenceError();
-                    setSequenceMode(event.target.checked);
-                    setSequenceIds(NO_SEQUENCE);
-                  }}
-                  label="여러 묶음 연달아 잡기"
+            <section className="flex flex-col gap-1">
+              <h3 className="text-overline uppercase text-ink-muted">묶음</h3>
+              <p className="text-body-lg font-semibold text-ink">
+                {groupLead.autoName} · {groupRounds.length}판
+              </p>
+              {/*
+                ★ "캐릭터만 다른" 이라고 말하지 않는다 — 열쇠가 사람 · 보스뿐이라 캐릭터까지 같은 중복 묶음도
+                  같은 그룹이 된다. 판마다 다른 것(캐릭터 · 소속 파티 · 고정팟)은 판 줄이 말한다.
+              */}
+              <p className="text-body-sm text-ink-muted">
+                같은 사람 · 같은 보스 묶음입니다. 체크한 판을 위에서부터, 앞 판이
+                끝나는 시각에 이어 잡습니다. 고정팟 · 소요 시간 수정은 판을 따로
+                열어서 합니다.
+              </p>
+            </section>
+
+            <section className="flex flex-col gap-1.5">
+              <h3 className="text-overline uppercase text-ink-muted">
+                판 {goingRounds.length}/{groupRounds.length}
+              </h3>
+              <RoundCheckList
+                rounds={groupRounds}
+                excludedIds={excludedRoundIds}
+                previewByRound={previewByRound}
+                baseStartsAt={groupFirst?.startsAt ?? null}
+                disabled={busy}
+                onToggle={(bundleId) => {
+                  // 이어 붙는 구간이 바뀐다 — 지난 실패 문장은 더 이상 이 요청의 이야기가 아니다.
+                  clearSequenceError();
+                  setExcludedRoundIds((prev) => toggled(prev, bundleId));
+                }}
+                // 그 묶음 하나로 단건 상세 — 그룹 상태는 `pickBundle` 이 비운다("다른 묶음" 은 목록으로).
+                onOpenSingle={(bundleId) => pickBundle(bundleId)}
+              />
+              {groupFirst === null || groupLast === null ? null : (
+                <HelperText>
+                  예상 · 전체{" "}
+                  <strong className="font-semibold tabular-nums text-ink">
+                    {formatKst(groupFirst.startsAt, "HH:mm")}~
+                    {clockFrom(groupFirst.startsAt, groupLast.endsAt)}
+                  </strong>
+                  . 판마다 그 묶음에 정해 둔 분, 없으면 체크한 참여자의 배율로
+                  계산합니다. 소요 시간은 잡은 뒤 일정 상세에서 고칠 수 있습니다.
+                  {groupCrossesWeek ? ` ${CROSS_WEEK_NOTE}` : null}
+                </HelperText>
+              )}
+            </section>
+
+            <section className="flex flex-col gap-1.5">
+              <h3 className="text-overline uppercase text-ink-muted">
+                갈 보스 {goingGroupBosses.length}/{groupBosses.length}
+              </h3>
+              {/*
+                ★ 보스 · 줄 순서는 기준 판의 것이다. 판마다 실제로 잡히는 순서는 **그 묶음의 순서**이고(서버가
+                  묶음 순서로 거른다), 그룹 열쇠가 같은 보스 집합이라 여기서 끈 보스는 모든 판에서 빠진다.
+              */}
+              <GroupBossCheckList
+                bosses={groupBosses}
+                excludedIds={excludedBossIds}
+                disabled={busy}
+                onToggle={(bossDifficultyId) => {
+                  clearSequenceError();
+                  setExcludedBossIds((prev) => toggled(prev, bossDifficultyId));
+                }}
+              />
+            </section>
+
+            <section className="flex flex-col gap-1.5">
+              <h3 className="text-overline uppercase text-ink-muted">
+                참여자{" "}
+                {members.length === 0
+                  ? ""
+                  : `${String(goingMembers.length)}/${String(members.length)}`}
+              </h3>
+              {membersQuery.isPending ? (
+                <Skeleton className="h-10" />
+              ) : membersQuery.isError ? (
+                <ErrorState
+                  title="구성원을 불러오지 못했습니다"
+                  onRetry={() => void membersQuery.refetch()}
+                  className="py-4"
                 />
-                {sequenceMode ? (
-                  <HelperText>
-                    고른 순서대로 앞 묶음이 끝나는 시각에 이어 잡습니다(최대{" "}
-                    {RUN_SEQUENCE_MAX_BUNDLES}개). 묶음마다 보스 전부 · 구성원
-                    전원으로 잡히니, 빼거나 시간을 고칠 묶음은 하나씩 잡아 주세요.
-                    {sequenceBundles.length < RUN_SEQUENCE_MIN_BUNDLES
-                      ? ` 두 개 이상 골라야 잡을 수 있습니다.`
-                      : null}
-                    {/* 상한이면 남은 줄이 막힌다 — 왜 안 눌리는지를 여기서 말한다. */}
-                    {sequenceFull
-                      ? ` ${String(RUN_SEQUENCE_MAX_BUNDLES)}개를 다 골랐습니다. 다른 묶음을 넣으려면 하나를 빼 주세요.`
-                      : null}
-                  </HelperText>
-                ) : null}
-                {/*
-                  ★ 캐릭터 목록 실패는 **실패로** 말한다(재시도 포함). 빈 목록일 때의 주황 경고와 가르지
-                    않으면 "추적 중인 캐릭터가 없어…" 라는 틀린 문장이 나온다(`charactersFailed`).
-                */}
-                {!sequenceMode ? null : charactersFailed ? (
-                  <ErrorState
-                    title="캐릭터 목록을 불러오지 못했습니다"
-                    onRetry={() => void charactersQuery.refetch()}
-                    className="py-4"
+              ) : members.length === 0 ? (
+                <p className="text-body-sm text-ink-muted">
+                  구성원이 없습니다. 파티 관리에서 파티원을 먼저 넣어 주세요.
+                </p>
+              ) : (
+                <>
+                  <GroupMemberCheckList
+                    members={members}
+                    excludedIds={excludedPersonIds}
+                    disabled={busy}
+                    onToggle={(personId) => {
+                      // 참여자 배율이 소요 시간을 바꾼다 — 지난 실패 문장을 지운다.
+                      clearSequenceError();
+                      setExcludedPersonIds((prev) => toggled(prev, personId));
+                    }}
                   />
-                ) : charactersLoaded && characters.length === 0 ? (
-                  <p className="rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2 text-body-sm text-ink">
-                    추적 중인 캐릭터가 없어 일정을 잡을 수 없습니다. 설정에서
-                    캐릭터를 먼저 골라 주세요.
-                  </p>
-                ) : null}
-              </section>
-            )}
-            <BundleList
-              bundles={bundleOptions}
-              isLoading={bundlesQuery.isLoading}
-              isError={bundlesQuery.isError}
-              onRetry={() => void bundlesQuery.refetch()}
-              onPick={(bundleId) => pickBundle(bundleId)}
-              sequence={
-                sequenceMode
-                  ? {
-                      // 살아 있는 묶음만 — 보관돼 사라진 id 가 번호를 건너뛰게 하지 않는다.
-                      order: sequenceBundles.map((bundle) => bundle.bundleId),
-                      full: sequenceFull,
-                      onToggle: toggleSequence,
-                    }
-                  : null
-              }
-              disabled={busy}
-            />
+                  {/* 0명이면 footer 의 이유 한 줄이 말한다(같은 문장을 두 번 쓰지 않는다). */}
+                  {/* 수는 보내는 목록(`groupPersonIds`) 그대로다 — 이 문장과 1/n 분모가 같은 변수를 읽는다. */}
+                  {groupPersonIds.length === 0 ? null : (
+                    <HelperText>
+                      체크한 {groupPersonIds.length}명이 판마다{" "}
+                      <strong className="font-semibold">참가</strong>로 들어가고,
+                      결정석이 판마다 그 {groupPersonIds.length}명으로 1/n
+                      나뉩니다.
+                    </HelperText>
+                  )}
+                </>
+              )}
+            </section>
+
+            {/*
+              캐릭터 목록 — 단건 상세와 같은 두 갈래(불러오지 못함 = 재시도가 있는 실패, 없음 = 주황 경고).
+              판마다 내 캐릭터는 서버가 정하지만(묶음 → 파티 → 본캐), 목록이 비면 어느 판도 잡을 수 없다.
+            */}
+            {viewerPersonId === null ? null : charactersFailed ? (
+              <ErrorState
+                title="캐릭터 목록을 불러오지 못했습니다"
+                onRetry={() => void charactersQuery.refetch()}
+                className="py-4"
+              />
+            ) : charactersLoaded && characters.length === 0 ? (
+              <p className="rounded-md border border-chip-soon-border bg-chip-soon-bg px-3 py-2 text-body-sm text-ink">
+                추적 중인 캐릭터가 없어 일정을 잡을 수 없습니다. 설정에서
+                캐릭터를 먼저 골라 주세요.
+              </p>
+            ) : null}
           </>
+        ) : pickedBundle === null ? (
+          <BundleList
+            bundles={listOptions}
+            isLoading={bundlesQuery.isLoading}
+            isError={bundlesQuery.isError}
+            onRetry={() => void bundlesQuery.refetch()}
+            onPick={pickListEntry}
+            disabled={busy}
+          />
         ) : (
           <>
             <section className="flex flex-col gap-1">
@@ -1885,14 +2193,8 @@ export function TimetableRunDialog({
                 ★ **조회를 기다리지 않는다.** 재료가 이미 손에 있으므로(목록 payload)
                   "미지정" 이라는 틀린 말을 할 순간이 아예 없다.
               */}
-              {(() => {
-                const mine = bundleOptions.find(
-                  (option) => option.partyId === pickedBundle.bundleId,
-                )?.mine;
-                return mine === null || mine === undefined ? null : (
-                  <MyCharacterMark mine={mine} density="card" />
-                );
-              })()}
+              {/* 목록 카드와 같은 함수(`bundleMine`) — 예전에는 목록 데이터에서 이 묶음 줄을 다시 찾았다. */}
+              <MyCharacterMark mine={bundleMine(pickedBundle)} density="card" />
             </section>
             <section className="flex flex-col gap-1.5">
               <h3 className="text-overline uppercase text-ink-muted">
@@ -2020,7 +2322,7 @@ export function TimetableRunDialog({
                       </strong>
                     </HelperText>
                   )}
-                  {/* 연달아와 같은 판정 · 같은 문장(`startsCrossWeek` · `CROSS_WEEK_NOTE`). */}
+                  {/* 그룹 상세와 같은 판정 · 같은 문장(`startsCrossWeek` · `CROSS_WEEK_NOTE`). */}
                   {singleCrossesWeek && goingBosses.length > 0 ? (
                     <HelperText>{CROSS_WEEK_NOTE}</HelperText>
                   ) : null}
@@ -2143,7 +2445,7 @@ export function TimetableRunDialog({
             {/*
               ★ 2026-12-10 2라운드 — 목록을 **불러오지 못한 것**과 **없는 것**을 가른다. 예전 조건
                 (`!isPending && characterId === null`)은 실패 때도 참이라 "추적 중인 캐릭터가 없어…" 라는
-                틀린 문장을 냈다. 실패면 재시도가 있는 `ErrorState` 다(연달아 모드와 같은 규칙).
+                틀린 문장을 냈다. 실패면 재시도가 있는 `ErrorState` 다(그룹 상세와 같은 규칙).
               ★ 등록 실패 문장은 여기가 아니라 footer 의 버튼 바로 위에 있다.
             */}
             {viewerPersonId === null ? null : charactersFailed ? (
@@ -2400,6 +2702,214 @@ function MemberCheckList({
   );
 }
 
+/**
+ * 그룹 상세의 **판** 목록 — 체크 + 판(묶음) 이름 + (다르면) 소속 파티 + 고정팟 + 내 캐릭터 + 예상 구간 +
+ * `이 판만 따로 →` (2026-12-10).
+ *
+ * ★ 판을 가르는 값은 **내 캐릭터**다(같은 사람 · 같은 보스인 묶음들이라). 그래서 판마다
+ *   `MyCharacterMark` 를 적는다 — 목록의 그룹 카드는 한 장에 하나로 적을 수 없어 이 자리로 미뤘다.
+ * ★ **이미 고정팟인 판**은 단건 상세와 같은 말(`이미 고정팟 · 매주 …`)을 적고, 처음 열 때 빠져 있다
+ *   (`pickGroup`). 빠진 이유가 그 줄에서 읽혀야 하므로 "기본으로 뺐다" 를 함께 적는다.
+ * ★ 줄은 `<div>` 이고 `<label>` 은 **체크 + 글자**까지만 감싼다(`BossCheckList` 와 같은 구조). 같은 줄에
+ *   `이 판만 따로 →` 버튼이 있어서다 — 라벨 안에 두 번째 컨트롤을 넣으면 라벨의 짝이 흐려진다.
+ * ★ `이 판만 따로 →` 는 그 묶음으로 **단건 상세**를 연다(2026-12-10 2라운드). 고정팟 · 보스별 소요 시간 수정은
+ *   단건 상세에만 있고, 판 하나만 잡을 때 나머지 체크를 하나씩 끌 필요도 없어진다.
+ * ★ 시각은 **예상**(`previewSequence`)이고, 체크한 판만으로 다시 이어 붙인다 — 가운데 판을 빼면 뒤 판이
+ *   당겨지고, 서버도 같은 규칙으로 잡는다. 꺼진 판 · 아직 예상이 없는 판은 `—` 다.
+ * ★ 순서 번호를 그리지 않는다(`<ul>`). 순서는 시각이 말한다.
+ */
+function RoundCheckList({
+  rounds,
+  excludedIds,
+  previewByRound,
+  baseStartsAt,
+  disabled,
+  onToggle,
+  onOpenSingle,
+}: {
+  readonly rounds: readonly BundleOptionWire[];
+  readonly excludedIds: ReadonlySet<string>;
+  readonly previewByRound: ReadonlyMap<string, SequencePreviewRow>;
+  /** 첫 판의 예상 시작 — 날이 바뀐 시각에 날짜를 붙이는 기준(`clockFrom`). 없으면 시각을 `—` 로 둔다. */
+  readonly baseStartsAt: Date | null;
+  /** 쓰는 중 — 체크와 `이 판만 따로` 를 막는다. */
+  readonly disabled: boolean;
+  readonly onToggle: (bundleId: string) => void;
+  /** 그 묶음 하나로 단건 상세를 연다. */
+  readonly onOpenSingle: (bundleId: string) => void;
+}) {
+  return (
+    <ul className="flex flex-col gap-1">
+      {rounds.map((round) => {
+        const checked = !excludedIds.has(round.bundleId);
+        const preview = checked
+          ? (previewByRound.get(round.bundleId) ?? null)
+          : null;
+        const subtitle = bundleSubtitle(round);
+        return (
+          <li className="min-w-0" key={round.bundleId}>
+            <div className={CHECK_ROW(checked)}>
+              <label className="flex min-w-0 flex-1 basis-48 items-start gap-2.5">
+                <span className="flex h-6 shrink-0 items-center">
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => onToggle(round.bundleId)}
+                  />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col gap-1">
+                  <span className="flex min-w-0 items-baseline gap-2">
+                    <span className="min-w-0 flex-1 truncate text-body-sm font-semibold text-ink">
+                      {round.name}
+                    </span>
+                    <span className="shrink-0 text-caption tabular-nums text-ink-muted">
+                      {preview === null || baseStartsAt === null
+                        ? "—"
+                        : `${clockFrom(baseStartsAt, preview.startsAt)}~${clockFrom(baseStartsAt, preview.endsAt)}`}
+                    </span>
+                  </span>
+                  {/* 소속 파티 · 보스 어긋남 — 목록 카드의 둘째 줄과 같은 판정(`bundleSubtitle`). */}
+                  {subtitle === null ? null : (
+                    <span className="truncate text-body-sm text-ink-muted">
+                      {subtitle}
+                    </span>
+                  )}
+                  {/*
+                    단건 상세의 고정 칸과 같은 말(`describeFixedSlot`). 문장은 14px · ink-muted 다 — 경고가
+                    아니라 "왜 빠져 있나" 의 설명이고, 켜면 이번 한 번만 더 잡힌다(단건과 같다).
+                  */}
+                  {round.fixedSlot === null ? null : (
+                    <span className="text-body-sm text-ink-muted">
+                      이미 고정팟 · {describeFixedSlot(round.fixedSlot)}
+                      {checked
+                        ? " — 이번 한 번 더 잡힙니다."
+                        : " — 매주 자동으로 잡혀 기본으로 뺐습니다."}
+                    </span>
+                  )}
+                  <MyCharacterMark mine={bundleMine(round)} density="card" />
+                </span>
+              </label>
+              {/*
+                ★ 접근 이름에 **어느 판인지**를 싣는다(3라운드). 같은 글자의 버튼이 판마다 하나씩이라, 보이는
+                  글자만으로는 화면 읽기 프로그램에서 줄들이 갈리지 않는다. 보이는 글자(`이 판만 따로`)를 이름 안에
+                  그대로 둔다 — 음성 명령으로 보이는 글자를 말해도 눌리게(WCAG 2.5.3). 화살표는 장식이다.
+              */}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-auto shrink-0 text-body-sm"
+                disabled={disabled}
+                aria-label={`${round.name}${round.myCharacterName === null ? "" : ` · ${round.myCharacterName}`} — 이 판만 따로 잡기`}
+                onClick={() => onOpenSingle(round.bundleId)}
+              >
+                이 판만 따로 <span aria-hidden>→</span>
+              </Button>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * 그룹 상세의 **갈 보스** 목록 — 체크만 있다 (2026-12-10).
+ *
+ * ★ `BossCheckList` 와 줄 모양(`CHECK_ROW` · 얼굴 · 이름)은 같고 **분 칸과 시각이 없다.** 판마다 캐릭터가
+ *   달라 같은 보스도 분 · 시작 시각이 판마다 다르므로, 한 줄에 하나로 적으면 어느 판의 값인지 거짓이 된다.
+ *   시각은 판 목록이 판 단위로 적는다. 단건 쪽 컴포넌트에 "분 칸 끄기" 프롭을 더하지 않은 것은 단건 경로를
+ *   한 글자도 바꾸지 않기 위해서다.
+ * ★ 줄 전체가 `<label>` 이다 — 분 칸이 없으므로 `BossCheckList` 의 "라벨 밖 숫자 칸" 사정이 없다.
+ */
+function GroupBossCheckList({
+  bosses,
+  excludedIds,
+  disabled,
+  onToggle,
+}: {
+  readonly bosses: readonly PartyBundleBossWire[];
+  readonly excludedIds: ReadonlySet<string>;
+  /** 쓰는 중 — 체크를 막는다. */
+  readonly disabled: boolean;
+  readonly onToggle: (bossDifficultyId: BossDifficultyId) => void;
+}) {
+  return (
+    <ul className="flex flex-col gap-1">
+      {bosses.map((entry) => {
+        const checked = !excludedIds.has(entry.bossDifficultyId);
+        return (
+          <li className="min-w-0" key={entry.bossDifficultyId}>
+            <label className={CHECK_ROW(checked)}>
+              <Checkbox
+                checked={checked}
+                disabled={disabled}
+                onChange={() => onToggle(entry.bossDifficultyId)}
+              />
+              <BossIcon
+                bossDifficultyId={entry.bossDifficultyId}
+                difficulty={entry.difficulty}
+                size="sm"
+              />
+              <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
+                {entry.koreanName}
+              </span>
+            </label>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * 그룹 상세의 **참여자** 목록 — 체크 + **사람 이름만** (2026-12-10 2라운드).
+ *
+ * ★ 단건의 `MemberCheckList` 는 얼굴(캐릭터 초상화) · 좌석 번호 · `본캐(부캐)` 를 그린다. 셋 다 **판마다 다른**
+ *   값이다 — 좌석 번호는 파티마다, 데려가는 캐릭터는 묶음마다 다르다. 첫 판 파티의 값으로 그리면 다른 판에서는
+ *   거짓이 된다. 그래서 여기서는 사람의 이름(`displayName` — 정식 사용자는 본캐 닉네임)만 적고, 판마다 다른
+ *   것은 판 줄이 말한다. 게스트 표시는 사람에 붙은 사실이라 남긴다.
+ * ★ 단건 쪽 컴포넌트에 "이름만" 프롭을 더하지 않았다 — 단건 경로를 한 글자도 바꾸지 않기 위해서다.
+ */
+function GroupMemberCheckList({
+  members,
+  excludedIds,
+  disabled,
+  onToggle,
+}: {
+  readonly members: readonly PartyMember[];
+  readonly excludedIds: ReadonlySet<string>;
+  /** 쓰는 중 — 체크를 막는다. */
+  readonly disabled: boolean;
+  readonly onToggle: (personId: PersonId) => void;
+}) {
+  return (
+    <ul className="flex flex-col gap-1">
+      {members.map((member) => {
+        const going = !excludedIds.has(member.personId);
+        return (
+          <li className="min-w-0" key={member.personId}>
+            <label className={CHECK_ROW(going)}>
+              <Checkbox
+                checked={going}
+                disabled={disabled}
+                onChange={() => onToggle(member.personId)}
+              />
+              <span className="min-w-0 flex-1 truncate text-body-sm text-ink">
+                {member.displayName}
+              </span>
+              {member.isGuest ? (
+                <span className="shrink-0 text-caption text-ink-muted">
+                  게스트
+                </span>
+              ) : null}
+            </label>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 /*
  * ★ 여기 있던 `MAX_FACES` · `BOSS_REVEAL_STEP` · `MemberFace` · `MemberFaceRow` ·
  *   `BossFaceRow` · `MoreChip` 은 **전부 `@/components/domain/party-option` 으로
@@ -2524,12 +3034,11 @@ function BundleList({
   isError,
   onRetry,
   onPick,
-  sequence,
   disabled,
 }: {
   /**
    * ★ `BundleOptionWire` 가 아니라 `PartyOptionData` 다 — 호출부가 묶음을 공용 컴포넌트가
-   *   읽는 모양으로 풀어서 넘기기 때문이다(`partyId` 자리에 **묶음 id** 가 들어간다).
+   *   읽는 모양으로 풀어서 넘기기 때문이다(`partyId` 자리에 **묶음 id 또는 그룹 id** 가 들어간다).
    *   변환을 여기서 하면 이 목록이 서버 타입을 알아야 하고, 공용 컴포넌트와 이 목록
    *   사이에 뜻이 다른 중간 타입이 하나 더 생긴다.
    */
@@ -2537,21 +3046,14 @@ function BundleList({
   readonly isLoading: boolean;
   readonly isError: boolean;
   readonly onRetry: () => void;
-  /** ⚠️ 받는 값은 **묶음 id** 다(`PartyOptionData.partyId` 자리에 실려 온다). */
-  readonly onPick: (bundleId: string) => void;
   /**
-   * "여러 묶음 연달아" 모드(2026-12-10). `null` 이면 예전 목록 그대로다.
-   * `order` 는 고른 순서대로의 묶음 id — 그 순서가 곧 잡히는 순서다.
+   * ⚠️ 받는 값은 카드의 `PartyOptionData.partyId` 자리 값 — **묶음 id** 또는 **그룹 id**(`group:` 접두사,
+   *    2026-12-10)다. 어느 쪽인지는 호출부(`pickListEntry`)가 가른다.
    */
-  readonly sequence: {
-    readonly order: readonly string[];
-    /** 상한에 닿았다 — 아직 안 고른 줄을 막는다(이유는 위 모드 설명이 말한다). */
-    readonly full: boolean;
-    readonly onToggle: (bundleId: string) => void;
-  } | null;
+  readonly onPick: (id: string) => void;
   /**
-   * 쓰는 중 — **두 모드 모두** 목록 전체를 막는다(바깥 `<fieldset disabled>` 하나). 단건이 쓰는 중에
-   * 다른 묶음을 고르면 그 요청의 결과가 다른 묶음을 보는 창에 떨어진다.
+   * 쓰는 중 — 목록 전체를 막는다(바깥 `<fieldset disabled>` 하나). 쓰는 중에 다른 카드를 고르면 그
+   * 요청의 결과가 다른 묶음을 보는 창에 떨어진다.
    */
   readonly disabled: boolean;
 }) {
@@ -2586,81 +3088,6 @@ function BundleList({
           </Link>
         }
       />
-    );
-  }
-
-  if (sequence !== null) {
-    /*
-      ── 연달아 모드 — 여러 줄을 순서대로 고른다 ─────────────────────────────────
-      ★ 줄 자체는 `PartyOption` 그대로다. `PartyOptionGrid` 는 한 줄만 고르는 격자라 여기서
-        배치(두 열 · `max-h-[60vh]` · `<li>` 의 `min-w-0` 가드)를 같은 값으로 옮겨 적었다.
-        다중 선택이 공용 격자로 올라가면 이 블록은 지워도 된다.
-      ★ 순서 번호는 줄 왼쪽의 동그라미다 — 고른 순서가 잡히는 순서이므로 숫자가 눈에 먼저
-        걸려야 한다. 안 고른 줄은 빈 동그라미라 "누르면 번호가 붙는다" 가 보인다.
-      ★ 보스가 없는 묶음은 **새로 고를 수 없다** — 서버가 400 으로 막을 묶음을 끼워 넣고 나서야
-        실패를 보게 하지 않는다. 이유 문장은 흐려진 줄 **밖**이라 제 대비를 지킨다.
-        ⚠️ **이미 고른 줄은 비어도 뺄 수 있다**(2026-12-10 2라운드). 고른 뒤 재조회로 보스가 0개가
-           되면 막힌 줄이 목록에 갇혀 잡기가 영영 꺼진다. 막는 것은 "새로 넣기" 뿐이고, 그런 줄이
-           골라져 있는 동안은 footer 가 버튼을 끄고 이유를 말한다.
-      ★ 상한(`full`)이면 아직 안 고른 줄도 같은 방식으로 막는다 — 눌러도 들어가지 않는 줄을 열어 두지
-        않는다. 이유는 위 모드 설명이 말한다.
-      ★ 쓰는 중에는 바깥 `<fieldset disabled>` 하나가 모든 줄을 막는다.
-    */
-    return (
-      <fieldset disabled={disabled} className="min-w-0">
-        <legend className="sr-only">연달아 잡을 묶음</legend>
-        <ul className="grid max-h-[60vh] grid-cols-1 items-stretch gap-2 overflow-y-auto sm:grid-cols-2">
-          {bundles.map((bundle) => {
-            const position = sequence.order.indexOf(bundle.partyId);
-            const picked = position >= 0;
-            const empty = bundle.bosses.length === 0;
-            // 막는 것은 **새로 넣기**뿐이다 — 이미 고른 줄은 언제나 뺄 수 있다.
-            const blocked = !picked && (empty || sequence.full);
-            return (
-              <li className="flex min-w-0 flex-col gap-1" key={bundle.partyId}>
-                <div className="flex min-w-0 flex-1 items-stretch gap-2">
-                  <span
-                    className={cn(
-                      "mt-2.5 flex size-6 shrink-0 items-center justify-center rounded-full",
-                      "text-caption font-semibold tabular-nums",
-                      picked
-                        ? "bg-primary text-surface"
-                        : "border border-border-strong bg-surface",
-                    )}
-                  >
-                    {picked ? (
-                      <>
-                        {position + 1}
-                        <span className="sr-only">번째</span>
-                      </>
-                    ) : null}
-                  </span>
-                  <fieldset
-                    disabled={blocked}
-                    className={cn("min-w-0 flex-1", blocked && "opacity-60")}
-                  >
-                    <PartyOption
-                      party={bundle}
-                      density="card"
-                      selected={picked}
-                      onSelect={sequence.onToggle}
-                    />
-                  </fieldset>
-                </div>
-                {!empty ? null : picked ? (
-                  <HelperText tone="error" className="pl-8">
-                    보스가 없어 이 묶음으로는 잡을 수 없습니다. 눌러서 빼 주세요.
-                  </HelperText>
-                ) : (
-                  <p className="pl-8 text-body-sm text-ink-muted">
-                    보스가 없는 묶음이라 고를 수 없습니다.
-                  </p>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </fieldset>
     );
   }
 

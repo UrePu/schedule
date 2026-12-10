@@ -3090,6 +3090,10 @@ export async function fetchMyBundles(
           // 묶음 쪽에 행이 있을 때만 "지정" 이다. 파티 폴백은 지정이 아니다.
           myCharacterAssigned: bundleCharacterId !== null,
           memberBossMinutes,
+          // 그룹 판정 열쇠(`BundleOptionWire.memberPersonIds`) — 위 지도와 같은 구성원 목록에서 명시적으로.
+          memberPersonIds: (membersByParty.get(raw.party_id) ?? []).map(
+            (member) => member.personId,
+          ),
           fixedSlot: fixedSlotBriefOf(fixedSlotByBundle.get(raw.id) ?? null),
         },
       ];
@@ -5540,26 +5544,26 @@ export type PartyRunsRequest = CreateRunBundleInput & {
 } & FixedSlotRunStamp;
 
 /**
- * 여러 묶음 연달아(`run-sequence.ts`) 전용 — 참여자와 인원을 호출자가 정하지 않고 **계획이 읽은
- * 지금 구성원 전원**으로 정한다(2026-12-10 2라운드).
+ * 묶음 그룹 이어 잡기(`run-sequence.ts`) 전용 — 참여자와 인원을 호출자가 정하지 않고 **계획이 읽은
+ * 지금 구성원**으로 정한다(2026-12-10). `"allMembers"` = 전원, `{ only }` = 전원 ∩ `only`.
  *
  * ★ 호출자가 구성원을 먼저 읽어 넘기면 계획이 구성원을 **한 번 더** 읽는다. 그 사이에 한 명이
  *   나가면 `entry_party_size` 는 n 인데 going 은 n-1 이 된다(`PartyRunsPlan` ★ — 두 번 읽지 않는다).
  */
-export type PartyRunsAllMembersRequest = Omit<
+export type PartyRunsMembersRequest = Omit<
   CreateRunBundleInput,
   "participantPersonIds" | "entryPartySize"
 > & {
   readonly bundleId: string;
-  readonly participants: "allMembers";
+  readonly participants: "allMembers" | { readonly only: readonly string[] };
 };
 
 /**
- * `participants: "allMembers"` 면 계획이 읽은 `members` 로 참여자 · 인원을 채운다. 아니면 요청을
+ * `participants` 가 있으면 계획이 읽은 `members` 로 참여자 · 인원(= 1/n 분모)을 채운다. 없으면 요청을
  * **그대로**(같은 객체) 돌려준다 — 기존 호출부의 동작이 한 글자도 바뀌지 않게.
  */
 function withPlanParticipants(
-  input: PartyRunsRequest | PartyRunsAllMembersRequest,
+  input: PartyRunsRequest | PartyRunsMembersRequest,
   members: readonly PartyMember[],
 ): PartyRunsRequest {
   if (!("participants" in input)) return input;
@@ -5568,10 +5572,24 @@ function withPlanParticipants(
       "이 파티에 구성원이 없습니다. 파티 관리에서 파티원을 먼저 넣어 주세요.",
     );
   }
+  let going: readonly PartyMember[] = members;
+  if (input.participants !== "allMembers") {
+    const only = new Set(input.participants.only);
+    // 그사이 나간 사람을 조용히 빼면 화면이 말한 인원과 1/n 분모가 갈라진다 — 거절하고 다시 보게 한다.
+    if ([...only].some((personId) => !members.some((m) => m.personId === personId))) {
+      throw ApiError.badRequest(
+        "고른 참여자 중 이 파티의 지금 구성원이 아닌 사람이 있습니다. 목록을 새로 불러와 주세요.",
+      );
+    }
+    going = members.filter((member) => only.has(member.personId));
+    if (going.length === 0) {
+      throw ApiError.badRequest("갈 파티원을 한 명 이상 골라 주세요.");
+    }
+  }
   return {
     ...input,
-    participantPersonIds: members.map((member) => member.personId),
-    entryPartySize: members.length,
+    participantPersonIds: going.map((member) => member.personId),
+    entryPartySize: going.length,
   };
 }
 
@@ -5619,7 +5637,7 @@ export interface PartyRunsPlan {
 
 export async function planPartyRuns(
   userId: string,
-  input: PartyRunsRequest | PartyRunsAllMembersRequest,
+  input: PartyRunsRequest | PartyRunsMembersRequest,
 ): Promise<PartyRunsPlan> {
   const db = getAdminDb();
   const myParticipantId = await requirePartyMembership(
@@ -5657,7 +5675,7 @@ export async function planPartyRuns(
     );
   }
 
-  // `allMembers` 는 인원을 아래에서 읽은 구성원 수로 정한다(`PartyRunsAllMembersRequest`).
+  // `participants` 가 있으면 인원을 아래에서 읽은 구성원으로 정한다(`PartyRunsMembersRequest`).
   if (
     !("participants" in input) &&
     (!Number.isFinite(input.entryPartySize) || input.entryPartySize < 1)

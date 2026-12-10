@@ -798,6 +798,12 @@ export interface BundleOptionWire {
    */
   readonly memberBossMinutes: Readonly<Record<string, CharacterBossMinutes | null>>;
   /**
+   * 그 파티의 **지금 구성원 전원**의 `personId`(2026-12-10). 일정 잡기 창이 "같은 사람 · 같은 보스"
+   * 묶음을 카드 하나로 묶는 열쇠다(`lib/bundle-groups.ts`). `memberBossMinutes` 의 키와 같은 집합이지만
+   * 그 키에 기대지 않는다 — 그 지도는 분을 싣기 위한 것이라 언젠가 빈 줄을 빼면 그룹이 조용히 갈라진다.
+   */
+  readonly memberPersonIds: readonly string[];
+  /**
    * 이 묶음의 **활성 고정팟**(2026-12-08 2라운드). 있으면 등록 창이 고정 체크를 막고
    * `이미 고정팟 · 매주 목 21:00` 을 보여 준다 — 한 묶음에 활성 규칙은 하나다. 서버도 런을 만들기
    * 전에 같은 확인으로 거절한다(등록 라우트). 마이그레이션 전에는 `null` 이다.
@@ -811,21 +817,31 @@ export interface MyBundlesResponse {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 묶음 여러 개 연달아 잡기 — `POST /api/schedule/runs/sequence` (2026-12-10)
+// 묶음 그룹(돌먹 판들)을 이어서 잡기 — `POST /api/schedule/runs/sequence` (2026-12-10)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * 한 번에 고를 수 있는 묶음 수. 하한 2 = 하나면 기존 등록 창의 일이다. 상한 10 = 발주 사례(같은
- * 사람들의 돈먹 묶음 6개)에 여유를 둔 값이고, 묶음마다 계획 왕복이 차례로 돌기 때문에 끝없이 열지
- * 않는다. 라우트 검증 · 서버 함수 · 화면이 이 두 값을 함께 읽는다.
+ * 한 번에 잡는 묶음(판) 수. 하한 1 = 그룹에서 한 판만 남겨도 잡을 수 있어야 한다. 상한 10 = 발주
+ * 사례(같은 사람들의 돌먹 묶음 6개)에 여유를 둔 값이고, 묶음마다 계획 왕복이 차례로 돌기 때문에
+ * 끝없이 열지 않는다. 라우트 검증 · 서버 함수 · 화면이 이 두 값을 함께 읽는다.
  */
-export const RUN_SEQUENCE_MIN_BUNDLES = 2;
+export const RUN_SEQUENCE_MIN_BUNDLES = 1;
 export const RUN_SEQUENCE_MAX_BUNDLES = 10;
 
 /** 요청 본문. `bundleIds` 의 순서가 곧 잡히는 순서다. */
 export interface RunSequenceBody {
   readonly scheduledAt: string;
   readonly bundleIds: readonly string[];
+  /**
+   * 갈 보스(그룹 공통 보스의 부분집합). **생략 = 묶음마다 보스 전부.** 묶음마다 이 집합에 든 보스만
+   * 그 묶음의 순서대로 잡는다. 묶음에 없는 보스가 섞여 있으면 400.
+   */
+  readonly bossDifficultyIds?: readonly string[];
+  /**
+   * 갈 사람(그룹 공통 구성원의 부분집합). **생략 = 지금 구성원 전원.** 서버가 계획 시점의 구성원과
+   * 교집합으로 참여자 · 1/n 분모를 정한다. 구성원이 아닌 사람이 섞여 있으면 400.
+   */
+  readonly participantPersonIds?: readonly string[];
 }
 
 /** 잡힌 묶음 하나의 요약 — 서버가 실제로 쓴 구간 `[startsAt, endsAt)` 이다. */

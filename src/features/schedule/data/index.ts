@@ -36,7 +36,7 @@ export {
   fetchRunShares,
   removePartyRun,
   registerPartyRunBundle,
-  // 묶음 여러 개 연달아 잡기(2026-12-10) — 일정표 등록 창의 "여러 묶음 연달아" 모드.
+  // 묶음 그룹(돌먹 판들) 이어 잡기(2026-12-10) — 일정표 등록 창의 그룹 카드 상세.
   registerPartyRunSequence,
   removePartyRuns,
   resetPartyShares,

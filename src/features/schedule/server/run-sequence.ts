@@ -22,21 +22,24 @@ import {
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
- * 묶음 여러 개를 **연달아** 잡는다 (2026-12-10)
+ * 묶음 그룹(돌먹 판들)을 **이어서** 잡는다 (2026-12-10)
  * ═════════════════════════════════════════════════════════════════════════════
  *
- * 발주: *"돌먹이나 묶음을 한번에 넣는방법"*. 같은 두 사람이 보스는 같고 캐릭터만 다른 묶음
- * (`본캐 림흉 돌먹` · `은월 림흉 돌먹` …)을 최대 6개 갖고 있고 보통 이어서 돈다. 빈 칸을 여섯 번
- * 누르고 매번 앞 묶음이 끝나는 시각을 계산해 고르던 일을 한 번으로 줄인다.
+ * 발주: *"돌먹이나 묶음을 한번에 넣는방법"* → *"1묶음 1 카드. 누르면 상세정보로"*. 같은 사람 · 같은
+ * 보스인 묶음(캐릭터만 다른 `본캐 림흉 돌먹` · `은월 림흉 돌먹` …)을 일정 잡기 창이 카드 하나로
+ * 묶고(`lib/bundle-groups.ts`), 그 상세에서 고른 판 · 보스 · 사람으로 이 함수가 이어 잡는다.
  *
- * ★ 묶음 하나하나는 **일정표 등록 창이 그 묶음을 고르고 아무것도 안 건드린 채 잡은 것**과 같다:
- *   보스 = 그 묶음의 보스 전부(묶음 순서) · 참가자 = 파티의 지금 구성원 전원 · 1/n 분모 = 그 수
- *   (둘 다 계획이 **자기가 읽은** 구성원으로 정한다 — `participants: "allMembers"`) ·
- *   내 캐릭터 = `pickRunCharacterId`(묶음 → 파티 → 본캐 — 등록 창 · 고정팟과 같은 함수) ·
- *   소요 시간은 보내지 않는다(서버 우선순위로 접힌다). 다른 판정을 여기 두면 "한 번에 잡은
- *   묶음" 과 "하나씩 잡은 묶음" 이 다르게 잡힌다.
+ * ★ 묶음 하나하나는 **일정표 등록 창이 그 묶음을 골라 같은 보스 · 사람만 체크해 잡은 것**과 같다:
+ *   보스 = 그 묶음 보스 중 `bossDifficultyIds` 에 든 것(생략 = 전부, 묶음 순서) · 참가자 · 1/n 분모 =
+ *   계획이 **자기가 읽은** 지금 구성원(∩ `participantPersonIds`) · 내 캐릭터 = `pickRunCharacterId`
+ *   (묶음 → 파티 → 본캐 — 등록 창 · 고정팟과 같은 함수) · 소요 시간은 보내지 않는다(서버 우선순위로
+ *   접힌다 — 판마다 캐릭터가 달라 분이 다르다).
+ * ★ 일정 잡기 창은 보스 · 사람을 **언제나 명시해서** 보낸다(2026-12-10 2라운드). 생략 경로("전부")는
+ *   계약에 남아 있지만, 생략하면 캐시가 낡은 동안 더해진 사람 · 보스가 화면이 말한 수 밖에서 잡힌다.
+ *   명시하면 잡히는 것은 언제나 화면이 말한 것이고, 그사이 **빠진** 사람 · 보스는 ⊆ 검사에서 그 판
+ *   이름을 붙인 400 으로 드러난다.
  * ★ **전부 계획한 뒤에 쓴다**(`PartyRunsPlan` 머리말). i 번째 시작 = (i-1) 번째 계획의 끝. 하나라도
- *   계획이 거절되면 아무것도 쓰지 않고 그 상태 코드로 답하며, 문장 앞에 묶음 이름을 붙인다.
+ *   계획이 거절되면 아무것도 쓰지 않고 그 상태 코드로 답하며, 문장 앞에 `N번째 판 · 이름` 을 붙인다.
  *   같은 파티의 두 묶음이 붙어 있어도 반열린 구간 `[시작, 끝)` 이라 서로 겹치지 않는다 —
  *   게다가 계획 단계에서는 앞 묶음이 아직 DB 에 없으므로 서로를 볼 일도 없다.
  * ⚠️ 쓰는 도중 실패(DB 오류)는 **5xx + 몇 개가 잡혔는지**다. 묶음마다 · 보스마다 따로 INSERT 하므로
@@ -74,7 +77,10 @@ export interface RunSequenceResult {
 const BUNDLE_NOT_FOUND =
   "그 보스 묶음을 찾을 수 없습니다. 보관됐거나 다른 파티의 묶음입니다. 목록을 새로 불러와 주세요.";
 
-/** 거절 문장 앞에 **어느 묶음인지** 붙인다. 상태 코드는 그대로다. 우리 문장이 아닌 예외는 건드리지 않는다. */
+/**
+ * 거절 문장 앞에 **어느 판인지**(`N번째 판 · 이름`) 붙인다 — 자동 이름끼리면 판 이름이 같을 수 있어 순번이 있어야
+ * 갈린다(2026-12-10 3라운드). 상태 코드는 그대로다. 우리 문장이 아닌 예외는 건드리지 않는다.
+ */
 function labelled(label: string, error: unknown): unknown {
   if (!(error instanceof ApiError)) return error;
   return new ApiError(error.kind, `${label}: ${error.message}`, error.status);
@@ -113,8 +119,10 @@ async function prepareBundle(
   index: number,
   row: SequenceBundleRow | undefined,
   candidateCharacterIds: readonly string[],
+  /** 갈 보스 부분집합. `null` = 그 묶음 보스 전부. */
+  bossSubset: ReadonlySet<string> | null,
 ): Promise<PreparedBundle> {
-  const ordinal = `${String(index + 1)}번째 묶음`;
+  const ordinal = `${String(index + 1)}번째 판`;
   if (row === undefined) {
     throw ApiError.badRequest(`${ordinal}: ${BUNDLE_NOT_FOUND}`);
   }
@@ -133,17 +141,38 @@ async function prepareBundle(
       순서는 일정 잡기 목록(`toBundleBosses`)과 **같은 비교**다 — 창이 미리 보여 준 순서와 잡히는
       순서가 같아야 한다.
     */
-    const bossIds = [...row.party_bundle_bosses]
+    const bundleBossIds = [...row.party_bundle_bosses]
       .sort(
         (a, b) =>
           a.sort_order - b.sort_order ||
           (a.boss_difficulty_id < b.boss_difficulty_id ? -1 : 1),
       )
       .map((entry) => entry.boss_difficulty_id);
-    if (bossIds.length === 0) {
+    if (bundleBossIds.length === 0) {
       throw ApiError.badRequest(
-        "이 묶음에 등록된 보스가 없습니다. 파티 관리에서 이 묶음에 갈 보스를 담아 주세요.",
+        "등록된 보스가 없습니다. 파티 관리에서 이 묶음에 갈 보스를 담아 주세요.",
       );
+    }
+    /*
+      부분집합은 **묶음 순서로** 걸러 낸다(보낸 순서가 아니다) — 판마다 보스 순서는 그 묶음의 것이다.
+      묶음에 없는 보스가 섞였으면 거절한다. 조용히 빼면 화면이 말한 건수와 잡힌 건수가 갈라진다.
+    */
+    if (bossSubset !== null) {
+      const missing = [...bossSubset].some(
+        (bossId) => !bundleBossIds.includes(bossId),
+      );
+      if (missing) {
+        throw ApiError.badRequest(
+          "고른 보스 중 이 판에 없는 보스가 있습니다. 목록을 새로 불러와 주세요.",
+        );
+      }
+    }
+    const bossIds =
+      bossSubset === null
+        ? bundleBossIds
+        : bundleBossIds.filter((bossId) => bossSubset.has(bossId));
+    if (bossIds.length === 0) {
+      throw ApiError.badRequest("갈 보스를 하나 이상 골라 주세요.");
     }
 
     /*
@@ -172,7 +201,7 @@ async function prepareBundle(
       characterId,
     };
   } catch (error) {
-    throw labelled(row.name, error);
+    throw labelled(`${ordinal} · ${row.name}`, error);
   }
 }
 
@@ -180,8 +209,8 @@ async function prepareBundle(
 function partialFailure(index: number, name: string): ApiError {
   const head =
     index === 0
-      ? `일정을 잡다가 실패했습니다. 첫 묶음(${name})은 일부만 잡혔을 수 있습니다.`
-      : `일정을 잡다가 ${String(index + 1)}번째 묶음(${name})에서 실패했습니다. 앞의 ${String(index)}개 묶음은 잡혔고, ${name}은 일부만 잡혔을 수 있습니다.`;
+      ? `일정을 잡다가 실패했습니다. 첫 판(${name})은 일부만 잡혔을 수 있습니다.`
+      : `일정을 잡다가 ${String(index + 1)}번째 판(${name})에서 실패했습니다. 앞의 ${String(index)}판은 잡혔고, ${name}은 일부만 잡혔을 수 있습니다.`;
   return new ApiError(
     "internal",
     `${head} 다시 누르기 전에 시간표를 확인해 주세요.`,
@@ -191,19 +220,41 @@ function partialFailure(index: number, name: string): ApiError {
 
 export async function createRunSequence(
   userId: string,
-  input: { readonly scheduledAt: Date; readonly bundleIds: readonly string[] },
+  input: {
+    readonly scheduledAt: Date;
+    readonly bundleIds: readonly string[];
+    /** 갈 보스 부분집합. 생략 = 묶음마다 전부(`RunSequenceBody.bossDifficultyIds`). */
+    readonly bossDifficultyIds?: readonly string[];
+    /** 갈 사람 부분집합. 생략 = 지금 구성원 전원(`RunSequenceBody.participantPersonIds`). */
+    readonly participantPersonIds?: readonly string[];
+  },
 ): Promise<RunSequenceResult> {
   const { bundleIds } = input;
+  if (input.bossDifficultyIds?.length === 0) {
+    throw ApiError.badRequest("갈 보스를 하나 이상 골라 주세요.");
+  }
+  if (input.participantPersonIds?.length === 0) {
+    throw ApiError.badRequest("갈 파티원을 한 명 이상 골라 주세요.");
+  }
+  const bossSubset =
+    input.bossDifficultyIds === undefined
+      ? null
+      : new Set(input.bossDifficultyIds);
+  // 계획이 자기가 읽은 구성원과 교집합을 낸다(`PartyRunsMembersRequest`) — 여기서는 구성원을 읽지 않는다.
+  const participants =
+    input.participantPersonIds === undefined
+      ? ("allMembers" as const)
+      : { only: input.participantPersonIds };
   if (
     bundleIds.length < RUN_SEQUENCE_MIN_BUNDLES ||
     bundleIds.length > RUN_SEQUENCE_MAX_BUNDLES
   ) {
     throw ApiError.badRequest(
-      `묶음은 ${String(RUN_SEQUENCE_MIN_BUNDLES)}개에서 ${String(RUN_SEQUENCE_MAX_BUNDLES)}개까지 고를 수 있습니다.`,
+      `판(묶음)은 한 번에 ${String(RUN_SEQUENCE_MIN_BUNDLES)}개에서 ${String(RUN_SEQUENCE_MAX_BUNDLES)}개까지 잡을 수 있습니다.`,
     );
   }
   if (new Set(bundleIds).size !== bundleIds.length) {
-    throw ApiError.badRequest("같은 묶음을 두 번 고를 수 없습니다.");
+    throw ApiError.badRequest("같은 판을 두 번 고를 수 없습니다.");
   }
   if (Number.isNaN(input.scheduledAt.getTime())) {
     throw ApiError.badRequest("일정 시각을 해석할 수 없습니다.");
@@ -229,7 +280,14 @@ export async function createRunSequence(
   */
   const settled = await Promise.allSettled(
     bundleIds.map((bundleId, index) =>
-      prepareBundle(db, userId, index, rows.get(bundleId), candidateCharacterIds),
+      prepareBundle(
+        db,
+        userId,
+        index,
+        rows.get(bundleId),
+        candidateCharacterIds,
+        bossSubset,
+      ),
     ),
   );
   const prepared: PreparedBundle[] = [];
@@ -246,7 +304,7 @@ export async function createRunSequence(
   const plans: { readonly bundle: PreparedBundle; readonly plan: PartyRunsPlan }[] =
     [];
   let cursor = input.scheduledAt;
-  for (const bundle of prepared) {
+  for (const [index, bundle] of prepared.entries()) {
     let plan: PartyRunsPlan;
     try {
       plan = await planPartyRuns(userId, {
@@ -256,12 +314,12 @@ export async function createRunSequence(
         scheduledAt: cursor,
         // 마지막 폴백일 뿐이다 — 등록 창이 보내는 것과 같은 상수(`CreateRunBody.durationMinutes`).
         durationMinutes: DEFAULT_RUN_MINUTES,
-        participants: "allMembers",
+        participants,
         characterId: bundle.characterId,
         note: null,
       });
     } catch (error) {
-      throw labelled(bundle.name, error);
+      throw labelled(`${String(index + 1)}번째 판 · ${bundle.name}`, error);
     }
     plans.push({ bundle, plan });
     cursor = plan.endsAt;

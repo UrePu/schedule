@@ -150,8 +150,8 @@ export interface PartyRunResponse {
   readonly fixed: FixedSlotRegistration | null;
 }
 /**
- * `POST /api/schedule/runs/sequence` 의 응답 — 묶음 여러 개를 **연달아** 잡은 결과.
- * `runs` 는 전부(묶음 순서 · 보스 순서), `bundles` 는 묶음마다 서버가 실제로 쓴 구간이다.
+ * `POST /api/schedule/runs/sequence` 의 응답 — 묶음 그룹의 판들을 **이어서** 잡은 결과.
+ * `runs` 는 전부(판 순서 · 보스 순서), `bundles` 는 판(묶음)마다 서버가 실제로 쓴 구간이다.
  * (런의 전송 모양이 이 파일에 살아서 `PartyRunResponse` 옆에 둔다. 묶음 요약은 `types.ts`.)
  */
 export interface RunSequenceResponse {
@@ -741,26 +741,36 @@ export async function registerPartyRunBundle(
   };
 }
 
-/** 연달아 잡기의 결과 — 런과 묶음 요약을 `Date` 로 되돌린 것. */
+/** 그룹 이어 잡기의 결과 — 런과 판(묶음) 요약을 `Date` 로 되돌린 것. */
 export interface RegisteredRunSequence {
   readonly runs: readonly ScheduledRun[];
   readonly bundles: readonly RunSequenceBundle[];
 }
 
 /**
- * → `POST /api/schedule/runs/sequence` — **묶음 여러 개를 연달아** 잡는다(2026-12-10).
+ * → `POST /api/schedule/runs/sequence` — **묶음 그룹의 판들을 이어서** 잡는다(2026-12-10).
  *
- * 보내는 것은 첫 시작 시각과 묶음 id(순서 = 잡히는 순서)뿐이다. 보스 · 참가자 · 내 캐릭터 ·
- * 소요 시간은 서버가 묶음마다 등록 창과 같은 규칙으로 정하고, i 번째 묶음을 앞 묶음이 끝나는
- * 시각에 놓는다. 하나라도 거절되면 아무것도 만들지 않는다(문장 앞에 그 묶음 이름).
+ * 보내는 것은 첫 시작 시각 · 묶음 id(순서 = 잡히는 순서) · (끈 것이 있을 때만) 갈 보스 · 갈 사람
+ * 부분집합이다. 내 캐릭터 · 소요 시간 · 1/n 분모는 서버가 묶음마다 등록 창과 같은 규칙으로 정하고,
+ * i 번째 묶음을 앞 묶음이 끝나는 시각에 놓는다. 하나라도 거절되면 아무것도 만들지 않는다.
  */
 export async function registerPartyRunSequence(input: {
   readonly scheduledAt: Date;
   readonly bundleIds: readonly string[];
+  /** 생략 = 묶음마다 보스 전부. */
+  readonly bossDifficultyIds?: readonly string[];
+  /** 생략 = 지금 구성원 전원. */
+  readonly participantPersonIds?: readonly string[];
 }): Promise<RegisteredRunSequence> {
   const payload: RunSequenceBody = {
     scheduledAt: input.scheduledAt.toISOString(),
     bundleIds: [...input.bundleIds],
+    ...(input.bossDifficultyIds === undefined
+      ? {}
+      : { bossDifficultyIds: [...input.bossDifficultyIds] }),
+    ...(input.participantPersonIds === undefined
+      ? {}
+      : { participantPersonIds: [...input.participantPersonIds] }),
   };
   const body = await request<RunSequenceResponse>(
     "/api/schedule/runs/sequence",
@@ -854,7 +864,16 @@ export async function fetchPartyBundles(
  */
 export async function fetchMyBundles(): Promise<readonly BundleOptionWire[]> {
   const body = await request<MyBundlesResponse>("/api/schedule/bundles/mine");
-  return body.bundles;
+  /*
+    ★ `memberPersonIds` 는 2026-12-10 에 더해진 칸이다. 롤백 · 배포 스큐로 **옛 서버 응답**이 오면 없다 —
+      그대로 두면 그룹 판정(`lib/bundle-groups.ts`)이 렌더 중에 `.length` 를 읽다 일정표 전체가 죽는다.
+      빈 배열로 접으면 그 묶음은 단독 카드로 남는다(예전 목록과 같다). 타입은 필수 그대로다.
+  */
+  return body.bundles.map((bundle) =>
+    Array.isArray(bundle.memberPersonIds)
+      ? bundle
+      : { ...bundle, memberPersonIds: [] },
+  );
 }
 
 /**
