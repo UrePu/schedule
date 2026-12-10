@@ -39,6 +39,9 @@ import type {
   PartySharesPayload,
   RunCharacterCandidate,
   RunCharacterCandidatesResponse,
+  RunSequenceBody,
+  RunSequenceBundle,
+  RunSequenceBundleWire,
   RunShareWeightInput,
   RunSharesPayload,
   SaveBundleBody,
@@ -145,6 +148,15 @@ export interface PartyRunResponse {
   readonly fixedSlotId: string | null;
   /** `fixed: true` 로 보냈을 때만 non-null(`FixedSlotRegistration` 머리말). */
   readonly fixed: FixedSlotRegistration | null;
+}
+/**
+ * `POST /api/schedule/runs/sequence` 의 응답 — 묶음 여러 개를 **연달아** 잡은 결과.
+ * `runs` 는 전부(묶음 순서 · 보스 순서), `bundles` 는 묶음마다 서버가 실제로 쓴 구간이다.
+ * (런의 전송 모양이 이 파일에 살아서 `PartyRunResponse` 옆에 둔다. 묶음 요약은 `types.ts`.)
+ */
+export interface RunSequenceResponse {
+  readonly runs: readonly ScheduledRunWire[];
+  readonly bundles: readonly RunSequenceBundleWire[];
 }
 /** 파티에 등록된 보스 목록. 저장 응답에는 제목이 바뀐 파티도 함께 실린다. */
 export interface PartyBossesResponse {
@@ -726,6 +738,41 @@ export async function registerPartyRunBundle(
     // 옛 서버(필드 없음)와 섞여도 깨지지 않게 `?? null`.
     fixedSlotId: body.fixedSlotId ?? null,
     fixed: body.fixed ?? null,
+  };
+}
+
+/** 연달아 잡기의 결과 — 런과 묶음 요약을 `Date` 로 되돌린 것. */
+export interface RegisteredRunSequence {
+  readonly runs: readonly ScheduledRun[];
+  readonly bundles: readonly RunSequenceBundle[];
+}
+
+/**
+ * → `POST /api/schedule/runs/sequence` — **묶음 여러 개를 연달아** 잡는다(2026-12-10).
+ *
+ * 보내는 것은 첫 시작 시각과 묶음 id(순서 = 잡히는 순서)뿐이다. 보스 · 참가자 · 내 캐릭터 ·
+ * 소요 시간은 서버가 묶음마다 등록 창과 같은 규칙으로 정하고, i 번째 묶음을 앞 묶음이 끝나는
+ * 시각에 놓는다. 하나라도 거절되면 아무것도 만들지 않는다(문장 앞에 그 묶음 이름).
+ */
+export async function registerPartyRunSequence(input: {
+  readonly scheduledAt: Date;
+  readonly bundleIds: readonly string[];
+}): Promise<RegisteredRunSequence> {
+  const payload: RunSequenceBody = {
+    scheduledAt: input.scheduledAt.toISOString(),
+    bundleIds: [...input.bundleIds],
+  };
+  const body = await request<RunSequenceResponse>(
+    "/api/schedule/runs/sequence",
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+  return {
+    runs: body.runs.map(reviveRun),
+    bundles: body.bundles.map((bundle) => ({
+      ...bundle,
+      startsAt: new Date(bundle.startsAt),
+      endsAt: new Date(bundle.endsAt),
+    })),
   };
 }
 

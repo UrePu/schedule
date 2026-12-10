@@ -36,6 +36,8 @@ export {
   fetchRunShares,
   removePartyRun,
   registerPartyRunBundle,
+  // 묶음 여러 개 연달아 잡기(2026-12-10) — 일정표 등록 창의 "여러 묶음 연달아" 모드.
+  registerPartyRunSequence,
   removePartyRuns,
   resetPartyShares,
   resetRunShares,
@@ -62,11 +64,13 @@ export type {
   PartyRunsResponse,
   PeoplePoolResponse,
   RegisteredRunBundle,
+  RegisteredRunSequence,
   RunCharactersResponse,
   RunEditResponse,
   RunEditResult,
   RunRemovalResponse,
   RunRemovalResult,
+  RunSequenceResponse,
   RunSignupResponse,
   ScheduledRunWire,
 } from "./schedule-queries";

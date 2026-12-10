@@ -5525,30 +5525,102 @@ export type FixedSlotRunStamp =
       readonly fixedOccurrenceWeekKey: WeekKey;
     };
 
-export async function createPartyRuns(
+/** 등록 요청 — `createPartyRuns` 의 입력에서 봇 전용 `isAbandoned` 만 뺀 것. 계획(`planPartyRuns`)이 받는다. */
+export type PartyRunsRequest = CreateRunBundleInput & {
+  /**
+   * ★ **어느 묶음으로 잡는가** (2026-10-16, 2단계). 일정표의 빈 칸이 묶음 하나를
+   *   고르므로 그 id 가 여기로 온다.
+   *
+   * 생략하면 **그 파티의 기본 묶음**(번호가 가장 작은 활성 묶음, 없으면 만든다)이다.
+   * 생략 경로가 남아 있는 이유: `/boss-plans` 의 등록 모달은 *계획표의 그 보스 한 건*
+   * 을 잡는 창이라 묶음을 묻지 않는다(그 보스가 어느 묶음에도 없을 수 있다 — 묶음을
+   * 강제하면 계획에서 일정을 잡는 길이 막힌다). 봇 `!보스등록` 도 같다.
+   */
+  readonly bundleId?: string | null;
+} & FixedSlotRunStamp;
+
+/**
+ * 여러 묶음 연달아(`run-sequence.ts`) 전용 — 참여자와 인원을 호출자가 정하지 않고 **계획이 읽은
+ * 지금 구성원 전원**으로 정한다(2026-12-10 2라운드).
+ *
+ * ★ 호출자가 구성원을 먼저 읽어 넘기면 계획이 구성원을 **한 번 더** 읽는다. 그 사이에 한 명이
+ *   나가면 `entry_party_size` 는 n 인데 going 은 n-1 이 된다(`PartyRunsPlan` ★ — 두 번 읽지 않는다).
+ */
+export type PartyRunsAllMembersRequest = Omit<
+  CreateRunBundleInput,
+  "participantPersonIds" | "entryPartySize"
+> & {
+  readonly bundleId: string;
+  readonly participants: "allMembers";
+};
+
+/**
+ * `participants: "allMembers"` 면 계획이 읽은 `members` 로 참여자 · 인원을 채운다. 아니면 요청을
+ * **그대로**(같은 객체) 돌려준다 — 기존 호출부의 동작이 한 글자도 바뀌지 않게.
+ */
+function withPlanParticipants(
+  input: PartyRunsRequest | PartyRunsAllMembersRequest,
+  members: readonly PartyMember[],
+): PartyRunsRequest {
+  if (!("participants" in input)) return input;
+  if (members.length === 0) {
+    throw ApiError.badRequest(
+      "이 파티에 구성원이 없습니다. 파티 관리에서 파티원을 먼저 넣어 주세요.",
+    );
+  }
+  return {
+    ...input,
+    participantPersonIds: members.map((member) => member.personId),
+    entryPartySize: members.length,
+  };
+}
+
+/**
+ * ═════════════════════════════════════════════════════════════════════════════
+ * 등록의 **계획** — 첫 쓰기 직전까지의 판정 결과 전부 (2026-12-10)
+ * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * 발주: *"돌먹이나 묶음을 한번에 넣는방법"*. 묶음 여러 개를 연달아 잡을 때(`run-sequence.ts`)
+ * 3번째가 겹침이면 1·2번째도 만들면 안 된다 — **전부 통과한 뒤에야** 첫 쓰기를 해야 한다.
+ * 그래서 `createPartyRuns` 를 계획(`planPartyRuns` — 검증 · 조회 · 소요 시간 · 겹침, 쓰기 없음)과
+ * 실행(`commitPartyRuns`)으로 갈랐다. `createPartyRuns` 는 둘을 곧바로 잇고 그 사이에 봇의
+ * `isAbandoned` 를 본다 — 가르기 전과 조회 · 쓰기의 순서가 한 줄도 다르지 않다.
+ *
+ * ★ 실행은 계획이 읽은 값을 **다시 읽지 않는다**(구성원 · 묶음 캐릭터 · 본캐 · 분). 두 번 읽으면
+ *   그 사이에 바뀐 값으로 미리 판정한 것과 실제로 쓰는 것이 갈라진다.
+ * ⚠️ 계획과 실행 사이에 남이 같은 시간대를 잡는 것은 막지 못한다. 가르기 전에도 겹침 조회와
+ *    INSERT 사이는 열려 있었다 — 여러 묶음이면 그 창이 묶음 수만큼 길어질 뿐이다.
+ */
+export interface PartyRunsPlan {
+  readonly db: AdminDb;
+  readonly userId: string;
+  readonly input: PartyRunsRequest;
+  readonly myParticipantId: string;
+  /** 소유 · 추적을 확인한 내 캐릭터. */
+  readonly characterId: string;
+  readonly requestedPairs: readonly (readonly [string, number | null])[];
+  /** 중복을 접은 보스 — 이 순서가 곧 배치 순서다. */
+  readonly bossIds: readonly string[];
+  readonly bosses: ReadonlyMap<string, BossCatalogEntry>;
+  readonly entryPartySize: number;
+  readonly runBundleId: string;
+  readonly members: readonly PartyMember[];
+  readonly bundleCharacterByParticipant: ReadonlyMap<string, string>;
+  readonly mainCharacterByUser: ReadonlyMap<string, string>;
+  /** `bossIds` 와 자리끼리 짝인 보스별 분. */
+  readonly durations: readonly number[];
+  readonly bundleFallback: number;
+  /** 묶음 전체의 분(`durations` 합). 연달아 잡을 때 다음 묶음의 시작이 여기서 나온다. */
+  readonly totalMinutes: number;
+  /** 점유 구간 `[startsAt, endsAt)` — 겹침 검사를 통과한 바로 그 구간. */
+  readonly startsAt: Date;
+  readonly endsAt: Date;
+}
+
+export async function planPartyRuns(
   userId: string,
-  input: CreateRunBundleInput & {
-    /**
-     * ★ **어느 묶음으로 잡는가** (2026-10-16, 2단계). 일정표의 빈 칸이 묶음 하나를
-     *   고르므로 그 id 가 여기로 온다.
-     *
-     * 생략하면 **그 파티의 기본 묶음**(번호가 가장 작은 활성 묶음, 없으면 만든다)이다.
-     * 생략 경로가 남아 있는 이유: `/boss-plans` 의 등록 모달은 *계획표의 그 보스 한 건*
-     * 을 잡는 창이라 묶음을 묻지 않는다(그 보스가 어느 묶음에도 없을 수 있다 — 묶음을
-     * 강제하면 계획에서 일정을 잡는 길이 막힌다). 봇 `!보스등록` 도 같다.
-     */
-    readonly bundleId?: string | null;
-    /**
-     * 봇 전용: **오류 답장이 이미 나갔는가**(`CommandContext.replyAbandoned`). 사전 조회가 끝난 뒤
-     * 첫 쓰기 직전에 보고, 참이면 아무것도 만들지 않고 빈 배열을 돌려준다. 그 외에는 언제나 한 건 이상을
-     * 돌려주므로 빈 배열이 곧 "만들지 않았다"이다.
-     *
-     * 사람은 오류를 보고 다시 치므로, 사전 조회가 멈춘 첫 요청이 뒤늦게 만들면 일정이 두 번 잡힌다.
-     * 겹침 검사도 못 막는다 — 멈춘 요청은 재입력이 만들기 전에 낡은 답을 받았을 수 있다. 웹은 넘기지 않는다.
-     */
-    readonly isAbandoned?: () => boolean;
-  } & FixedSlotRunStamp,
-): Promise<readonly ScheduledRun[]> {
+  input: PartyRunsRequest | PartyRunsAllMembersRequest,
+): Promise<PartyRunsPlan> {
   const db = getAdminDb();
   const myParticipantId = await requirePartyMembership(
     db,
@@ -5585,10 +5657,13 @@ export async function createPartyRuns(
     );
   }
 
-  if (!Number.isFinite(input.entryPartySize) || input.entryPartySize < 1) {
+  // `allMembers` 는 인원을 아래에서 읽은 구성원 수로 정한다(`PartyRunsAllMembersRequest`).
+  if (
+    !("participants" in input) &&
+    (!Number.isFinite(input.entryPartySize) || input.entryPartySize < 1)
+  ) {
     throw ApiError.badRequest("파티 인원수는 1명 이상이어야 합니다.");
   }
-  const entryPartySize = Math.min(Math.trunc(input.entryPartySize), 24);
 
   const bosses = getBossEntryMap(bossIds);
   for (const bossId of bossIds) {
@@ -5651,6 +5726,9 @@ export async function createPartyRuns(
     ⚠️ **이미 잡힌 런은 건드리지 않는다.** 이 계산은 INSERT 할 새 런의 분만 정한다.
   */
   const members = await fetchPartyMembers(userId, input.partyId);
+  // 이 아래와 실행(`commitPartyRuns`)은 참여자 · 인원을 `request` 에서만 읽는다.
+  const request = withPlanParticipants(input, members);
+  const entryPartySize = Math.min(Math.trunc(request.entryPartySize), 24);
   const [savedDurations, bundleCharacterByParticipant, mainCharacterByUser] =
     await Promise.all([
       loadBundleBossDurations(db, runBundleId),
@@ -5668,7 +5746,7 @@ export async function createPartyRuns(
     members,
     bundleCharacterByParticipant,
     mainCharacterByUser,
-    participantPersonIds: input.participantPersonIds,
+    participantPersonIds: request.participantPersonIds,
     myPersonId: userId,
     myCharacterId: characterId,
   });
@@ -5720,8 +5798,52 @@ export async function createPartyRuns(
     );
   }
 
-  // 사전 조회가 여기서 끝난다. 이 아래가 사용자의 요청을 처음으로 쓰는 자리다(`isAbandoned` 머리말).
-  if (input.isAbandoned?.() === true) return [];
+  return {
+    db,
+    userId,
+    input: request,
+    myParticipantId,
+    characterId,
+    requestedPairs,
+    bossIds,
+    bosses,
+    entryPartySize,
+    runBundleId,
+    members,
+    bundleCharacterByParticipant,
+    mainCharacterByUser,
+    durations,
+    bundleFallback,
+    totalMinutes,
+    startsAt: input.scheduledAt,
+    endsAt: span,
+  };
+}
+
+/**
+ * 계획을 **쓴다** — 소요 시간 저장 → 런 · 참가 기록 INSERT → 응답 조립. 판정은 끝나 있다
+ * (`PartyRunsPlan` 머리말). 보스마다 따로 INSERT 하므로 중간에 실패하면 앞 보스들이 남는다.
+ */
+export async function commitPartyRuns(
+  plan: PartyRunsPlan,
+): Promise<readonly ScheduledRun[]> {
+  const {
+    db,
+    userId,
+    input,
+    myParticipantId,
+    characterId,
+    requestedPairs,
+    bossIds,
+    bosses,
+    entryPartySize,
+    runBundleId,
+    members,
+    bundleCharacterByParticipant,
+    mainCharacterByUser,
+    durations,
+    bundleFallback,
+  } = plan;
 
   /*
     ── 고친 값은 **파티에도 남는다** ─────────────────────────────────────────────
@@ -5931,6 +6053,27 @@ export async function createPartyRuns(
       participants.get(run.id) ?? [],
     ),
   );
+}
+
+/** 묶음 하나 등록 = 계획 → (봇이면 오류 답장 확인) → 실행. 순서는 가르기 전과 같다(`PartyRunsPlan` 머리말). */
+export async function createPartyRuns(
+  userId: string,
+  input: PartyRunsRequest & {
+    /**
+     * 봇 전용: **오류 답장이 이미 나갔는가**(`CommandContext.replyAbandoned`). 사전 조회가 끝난 뒤
+     * 첫 쓰기 직전에 보고, 참이면 아무것도 만들지 않고 빈 배열을 돌려준다. 그 외에는 언제나 한 건 이상을
+     * 돌려주므로 빈 배열이 곧 "만들지 않았다"이다.
+     *
+     * 사람은 오류를 보고 다시 치므로, 사전 조회가 멈춘 첫 요청이 뒤늦게 만들면 일정이 두 번 잡힌다.
+     * 겹침 검사도 못 막는다 — 멈춘 요청은 재입력이 만들기 전에 낡은 답을 받았을 수 있다. 웹은 넘기지 않는다.
+     */
+    readonly isAbandoned?: () => boolean;
+  },
+): Promise<readonly ScheduledRun[]> {
+  const plan = await planPartyRuns(userId, input);
+  // 사전 조회가 여기서 끝난다. 이 아래가 사용자의 요청을 처음으로 쓰는 자리다(`isAbandoned` 머리말).
+  if (input.isAbandoned?.() === true) return [];
+  return commitPartyRuns(plan);
 }
 
 /**

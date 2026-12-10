@@ -810,6 +810,42 @@ export interface MyBundlesResponse {
   readonly bundles: readonly BundleOptionWire[];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 묶음 여러 개 연달아 잡기 — `POST /api/schedule/runs/sequence` (2026-12-10)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 한 번에 고를 수 있는 묶음 수. 하한 2 = 하나면 기존 등록 창의 일이다. 상한 10 = 발주 사례(같은
+ * 사람들의 돈먹 묶음 6개)에 여유를 둔 값이고, 묶음마다 계획 왕복이 차례로 돌기 때문에 끝없이 열지
+ * 않는다. 라우트 검증 · 서버 함수 · 화면이 이 두 값을 함께 읽는다.
+ */
+export const RUN_SEQUENCE_MIN_BUNDLES = 2;
+export const RUN_SEQUENCE_MAX_BUNDLES = 10;
+
+/** 요청 본문. `bundleIds` 의 순서가 곧 잡히는 순서다. */
+export interface RunSequenceBody {
+  readonly scheduledAt: string;
+  readonly bundleIds: readonly string[];
+}
+
+/** 잡힌 묶음 하나의 요약 — 서버가 실제로 쓴 구간 `[startsAt, endsAt)` 이다. */
+export interface RunSequenceBundle {
+  readonly bundleId: string;
+  readonly partyId: string;
+  readonly name: string;
+  readonly startsAt: Date;
+  readonly endsAt: Date;
+  /** 그 묶음으로 만든 런 수(보스 수). */
+  readonly runCount: number;
+}
+
+/** `RunSequenceBundle` 의 전송 모양 — 시각만 ISO 문자열이다. */
+export interface RunSequenceBundleWire
+  extends Omit<RunSequenceBundle, "startsAt" | "endsAt"> {
+  readonly startsAt: string;
+  readonly endsAt: string;
+}
+
 /**
  * ═════════════════════════════════════════════════════════════════════════════
  * 묶음 분배를 바꾸는 **세 가지 방법** — 비워 두기가 그중 하나다

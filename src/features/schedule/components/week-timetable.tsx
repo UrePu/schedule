@@ -794,7 +794,7 @@ export function WeekTimetable({
         나옵니다.
         {viewerPersonId === null
           ? null
-          : " 아래 격자의 빈 칸을 누르면 그 시각으로 일정을 잡을 수 있습니다."}
+          : " 아래 격자의 빈 칸을 누르면 그 시각으로 일정을 잡을 수 있고, 18시 이전 같은 다른 시각은 열린 창에서 바꿀 수 있습니다."}
       </p>
     ) : null}
 
@@ -968,9 +968,10 @@ export function WeekTimetable({
                       호버가 없다. 키보드 활성화는 좌표가 없어 축 한가운데로 떨어지므로
                       (`slotMinuteFromClick` 의 `detail === 0`), **그 값을 말해 준다** —
                       그러면 호버로만 알 수 있는 정보가 하나도 남지 않는다.
-                      시각은 잡은 뒤 상세 창의 `시각 옮기기` 로 고칠 수 있다.
+                      그 값은 **처음 값**일 뿐이다(2026-12-10) — 등록 창 위쪽에서 요일·시각을
+                      바꿀 수 있어, 축 밖(18시 이전)도 여기서 잡힌다.
                   */
-                  aria-label={`${day.label} 빈 칸 — 보스 일정 잡기. 마우스로는 누른 자리의 시각(${String(SLOT_MINUTES)}분 단위)으로, 키보드로는 ${formatAxisClock(keyboardSlotMinute)} 부터 잡힙니다.`}
+                  aria-label={`${day.label} 빈 칸 — 보스 일정 잡기. 마우스로는 누른 자리의 시각(${String(SLOT_MINUTES)}분 단위)으로, 키보드로는 ${formatAxisClock(keyboardSlotMinute)} 부터 잡히고, 열린 창에서 요일·시각을 바꿀 수 있습니다(18시 이전도).`}
                   onClick={(event) => {
                     /*
                       등록 창이 열리는 순간 라벨을 거둔다 — 창 위로 떠 있을 자리가 아니고,
@@ -1114,10 +1115,12 @@ export function WeekTimetable({
     {/*
       등록 창. `key` 에 시각을 넣어 **칸을 바꿔 누르면 다시 마운트**되게 한다 —
       앞서 고른 파티가 남아 있으면 "다른 칸을 눌렀는데 이미 골라져 있는" 상태가 된다.
+      `days` 는 상세 창과 같은 이유로 넘긴다 — 창 안 요일 선택지가 격자와 같은 주여야 한다.
     */}
     <TimetableRunDialog
       key={composeAt === null ? "compose-none" : composeAt.toISOString()}
       startsAt={composeAt}
+      days={days}
       onClose={() => {
         setComposeAt(null);
       }}
