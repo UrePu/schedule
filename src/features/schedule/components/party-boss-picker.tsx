@@ -19,6 +19,8 @@ import { cn } from "@/lib/utils";
 import type { BossCatalogEntry, BossDifficultyId } from "@/types/domain";
 import { josa } from "@/lib/text/josa";
 
+import { NO_CRYSTAL_LABEL } from "../lib/crystal";
+
 /**
  * 파티가 **묶어서 도는 보스**를 고르는 목록 (발주 요구, 2026-08-18).
  *
@@ -523,11 +525,13 @@ export function PartyBossPicker({
                 }
                 trailing={
                   <span className="flex items-center gap-2">
+                    {/* 값이 솔로 기준가 자체라 0 이면 곧 결정석이 없는 보스다(`isNoCrystalPrice`). */}
                     <MesoAmount
                       value={entry.crystalPriceMeso}
                       compact
                       suffix={false}
                       tone="muted"
+                      zeroLabel={NO_CRYSTAL_LABEL}
                       className="text-caption"
                     />
                     <Plus aria-hidden size={14} className="text-ink-muted" />

@@ -26,7 +26,10 @@ import {
   describeSnapshotFreshness,
   formatKstFull,
 } from "@/components/domain";
-import { crystalShareMeso } from "@/features/schedule/lib/crystal";
+import {
+  crystalShareMeso,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
 import { getBossEntryMap, getBossShortName } from "@/lib/boss-master";
 import {
   collapseToOnePlanPerBoss,
@@ -514,9 +517,11 @@ function RemainingMeso({
   readonly amountClassName?: string;
 }) {
   /*
-    `known === 0 && unknown === 0` 은 남은 계획이 없다는 뜻이라 이 컴포넌트가 애초에
-    그려지지 않는다. 그래도 금액 쪽으로 떨어뜨려 둔다 — 값이 0 인 것과 값을 모르는
-    것은 다르고, 여기서는 진짜로 0 이다.
+    `known === 0 && unknown === 0` 인데 이 컴포넌트가 그려지면(부르는 쪽은 `count > 0` 일 때만
+    부른다) 남은 것이 **전부 결정석 없는 보스**다(솔로 기준가 정확히 0, 예: 챌린저스 캐릭터의
+    힐데 — 양수 가격의 1/n 몫은 0 이 될 수 없다). 그때 맨 `0` 은 잘린 금액처럼 읽히므로
+    `결정석 없음`(2026-12-18, 봇 `!숙제` · `!결정석` 과 같은 표기). 미확인과는 다르다 —
+    여기서는 진짜로 0 이고, 미확인이 섞이면 위 분기나 아래 `(가격 미확인 N)` 이 말한다.
   */
   if (known === 0 && unknown > 0) {
     return <span className="text-ink-muted">가격 미확인 {unknown}건</span>;
@@ -527,6 +532,7 @@ function RemainingMeso({
         value={known}
         compact
         suffix={false}
+        zeroLabel={unknown === 0 ? NO_CRYSTAL_LABEL : undefined}
         className={amountClassName}
       />
       {unknown > 0 ? (

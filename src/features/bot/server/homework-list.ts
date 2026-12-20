@@ -29,6 +29,11 @@ import "server-only";
  * 평문 목록이 읽기 힘든 이유가 캐릭터 이름이 줄마다 반복되는 것이기 때문이다.
  */
 
+import {
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
+import { getBossEntry } from "@/lib/boss-master";
 import { formatApproxDuration } from "@/lib/domain/boss-duration-distribute";
 import { formatMesoCompact } from "@/lib/utils";
 import type { BossCycle, BossDifficultyTier } from "@/types/domain";
@@ -135,6 +140,11 @@ export interface HomeworkCard {
    * 모집단이다. 목록을 문턱·15줄로 잘라도 이 값은 자르지 않는다(`totalMeso` 와 같은 규칙).
    */
   readonly totalMinutes: number;
+  /**
+   * 남은 것이 **전부 결정석 없는 보스**(가격 정확히 0)라 합계가 0 인가(`isNoCrystalOnly`).
+   * 요약 줄이 맨 `0` 대신 `결정석 없음` 을 쓰는 근거다.
+   */
+  readonly noCrystalOnly: boolean;
   /** 목록에 실제로 오른 건수. */
   readonly listedCount: number;
   /**
@@ -144,6 +154,30 @@ export interface HomeworkCard {
   readonly notes: readonly string[];
   /** 남은 금액이 큰 캐릭터 순. */
   readonly characters: readonly HomeworkCardCharacter[];
+}
+
+/**
+ * 남은 것이 **전부 결정석 없는 보스**라 합계가 0 인가 — 그때 요약 줄의 금액 자리는 맨 `0` 이
+ * 아니라 `결정석 없음`(`NO_CRYSTAL_LABEL`)이다.
+ *
+ * ★ 판정은 보스 id 가 아니라 **가격이 정확히 0** 인가(`isNoCrystalPrice`).
+ * ★ 가격 미확인(`null`)이 하나라도 섞이면 `false` — 그 경우의 기존 표기(`0` + "가격 미확인
+ *   N건")는 바꾸지 않는다. 미확인은 "모른다"이지 "없다"가 아니다(§1.3 D4).
+ * ★ 남은 것이 0 건이면 `false` — 그때는 부르는 쪽이 빈 상태 문구를 쓴다.
+ */
+export function isNoCrystalOnly(remaining: {
+  readonly items: readonly Pick<RemainingBoss, "bossDifficultyId">[];
+  readonly totalMeso: number;
+  readonly unknownCount: number;
+}): boolean {
+  return (
+    remaining.items.length > 0 &&
+    remaining.totalMeso === 0 &&
+    remaining.unknownCount === 0 &&
+    remaining.items.every((item) =>
+      isNoCrystalPrice(getBossEntry(item.bossDifficultyId)?.crystalPriceMeso),
+    )
+  );
 }
 
 /**
@@ -166,7 +200,16 @@ export async function buildHomeworkCard(
 
   const eligible = worthListing(remaining.items);
   const shown = eligible.slice(0, HOMEWORK_LIST_MAX);
-  const belowCount = remaining.items.length - eligible.length;
+  /*
+    ★ 문턱 아래 **결정석**만 센다 — 결정석이 없는 보스(솔로 기준가 정확히 0, 예: 시즌 보스
+      힐데)는 "2억 이하 결정석" 이 아니다. 판정은 보스 id 가 아니라 가격이다(`isNoCrystalPrice`).
+      합계(`남은 N건 · 총액`)와 카드 소계는 건드리지 않는다 — 그쪽의 0 은 그냥 0 이다.
+  */
+  const belowCount = remaining.items.filter(
+    (item) =>
+      item.shareMeso < HOMEWORK_MIN_MESO &&
+      !isNoCrystalPrice(getBossEntry(item.bossDifficultyId)?.crystalPriceMeso),
+  ).length;
   const cutCount = eligible.length - shown.length;
 
   const byCharacter = new Map<string, HomeworkCardBoss[]>();
@@ -225,6 +268,7 @@ export async function buildHomeworkCard(
     totalCount: remaining.items.length,
     totalMeso: remaining.totalMeso,
     totalMinutes: remaining.totalMinutes,
+    noCrystalOnly: isNoCrystalOnly(remaining),
     listedCount: shown.length,
     notes,
     characters,
@@ -238,7 +282,12 @@ export function homeworkSummaryLine(card: HomeworkCard): string {
       남은 시간"*). ⚠️ `buildHomeworkCardViewFromRemaining` 의 `summary` 와 **글자가 같아야
       한다** — 그쪽도 같은 `remainingSummaryText` 를 부른다.
   */
-  return remainingSummaryText(card.totalCount, card.totalMeso, card.totalMinutes);
+  return remainingSummaryText(
+    card.totalCount,
+    card.totalMeso,
+    card.totalMinutes,
+    card.noCrystalOnly,
+  );
 }
 
 /**
@@ -250,7 +299,13 @@ export function remainingSummaryText(
   count: number,
   meso: number,
   minutes: number,
+  /**
+   * 남은 것이 전부 결정석 없는 보스(`isNoCrystalOnly`)면 금액 자리에 맨 `0` 대신
+   * `결정석 없음`. 기본 `false` — 가격 미확인이 섞인 경우 등 기존 표기는 그대로다.
+   */
+  noCrystalOnly = false,
 ): string {
-  const head = `남은 ${String(count)}건 · ${formatMesoCompact(meso)}`;
+  const amount = noCrystalOnly ? NO_CRYSTAL_LABEL : formatMesoCompact(meso);
+  const head = `남은 ${String(count)}건 · ${amount}`;
   return count === 0 ? head : `${head} · ${formatApproxDuration(minutes)}`;
 }

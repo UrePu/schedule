@@ -52,6 +52,12 @@ export interface DifficultyRow {
    * 12칸에 들어가지 않는 시즌/이벤트 보스만 `false` 다(마이그레이션 43).
    */
   readonly countsTowardWeeklyLimit: boolean
+  /**
+   * 챌린저스 월드 캐릭터만 도전할 수 있는가(`challengers_world_only`, 기본 `false`).
+   * 힐데·메이린만 `true` 다(`20261218120000_season_boss_hilde.sql`). 시간별 동기화가 12/12
+   * 면제를 챌린저스 계열 캐릭터로 좁히는 데 쓴다.
+   */
+  readonly challengersWorldOnly: boolean
 }
 
 export interface PriceRow {
@@ -135,6 +141,23 @@ const PRICE_PATCH_202609_FILE = '20260914140000_crystal_prices_2026_09_patch.sql
  * 벨로나 출시와 **같은 모양의 UPDATE** 이고, 나중 파일이므로 벨로나 뒤에 읽어 덮는다.
  */
 const MEILIN_RETIRE_FILE = '20261102120000_retire_meilin.sql'
+/**
+ * 시즌 보스 힐데(1.2.422, 2026-12-17). 메이린과 같은 모양이라 **보스·난이도·12칸 면제·
+ * 줄임말·시세·별칭이 전부 이 파일에서** 나온다. 메이린과 달리 `cycle` 을 처음부터
+ * `season` 으로 넣으므로 주기 덮어쓰기 블록이 없다.
+ * ⚠️ 시세가 **0** 이다 — 미상(`null`)이 아니라 "결정석이 나오지 않는다"는 공지 사실이다.
+ */
+const HILDE_FILE = '20261218120000_season_boss_hilde.sql'
+/**
+ * 익스트림 림보 · 익스트림 발드릭스(1.2.420, 2026-10-22). 보스 그룹은 시드에 이미 있으므로
+ * **난이도·줄임말·시세(null, 미상)·별칭만** 이 파일에서 나온다.
+ */
+const LIMBO_BALDRIX_EXTREME_FILE = '20261218120100_limbo_baldrix_extreme.sql'
+/**
+ * 1.2.420 결정석 시세(익스트림 카링 ↔ 하드 유피테르 **맞바꿈**, 2026-10-22 10:00 KST).
+ * 9월 패치와 같이 옛 행 위에 **새 효력 시각으로 얹은** 행이라 이력에 합친다.
+ */
+const PRICE_PATCH_20261022_FILE = '20261218120200_crystal_prices_2026_10_22_patch.sql'
 
 /** 보스 4표에 DML 을 걸어도 되는 파일 목록. 이 밖은 파서가 거부한다. */
 const MANIFEST_FILES: readonly string[] = [
@@ -149,6 +172,9 @@ const MANIFEST_FILES: readonly string[] = [
   LOTUS_SHORTHAND_FILE,
   PRICE_PATCH_202609_FILE,
   MEILIN_RETIRE_FILE,
+  HILDE_FILE,
+  LIMBO_BALDRIX_EXTREME_FILE,
+  PRICE_PATCH_20261022_FILE,
 ]
 
 const BOSS_TABLES = [
@@ -282,12 +308,23 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
   const meilinRetireSql = stripComments(
     await readFile(path.join(migrationsDir, MEILIN_RETIRE_FILE), 'utf8'),
   )
+  const hildeSql = stripComments(
+    await readFile(path.join(migrationsDir, HILDE_FILE), 'utf8'),
+  )
+  const limboBaldrixExtremeSql = stripComments(
+    await readFile(path.join(migrationsDir, LIMBO_BALDRIX_EXTREME_FILE), 'utf8'),
+  )
+  const pricePatch20261022Sql = stripComments(
+    await readFile(path.join(migrationsDir, PRICE_PATCH_20261022_FILE), 'utf8'),
+  )
 
   // ── 17-1. 보스 그룹 ───────────────────────────────────────────────────────
   const bosses = [
     ...tuplesAfter(seed, 'insert into public.bosses (', '보스 그룹'),
     // 43: 시드가 일부러 뺐던 시즌 보스. 그래서 **여기서만** 나온다.
     ...tuplesAfter(meilinSql, 'insert into public.bosses (', '보스 그룹(메이린)'),
+    // 2026-12-17 시즌 보스. 시드에 없던 보스라 그룹도 이 파일에서 나온다.
+    ...tuplesAfter(hildeSql, 'insert into public.bosses (', '보스 그룹(힐데)'),
   ].map(
     (tuple): BossRow => {
       const f = fieldsOf(tuple, 6, '보스 그룹')
@@ -363,6 +400,26 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
   }
 
   /*
+    ── 힐데 · 익림 · 익발 (2026-12-18) ─────────────────────────────────────────
+    새 엔트리의 줄임말이라 앞 파일들과 겹치는 id 가 없다. 그래도 순서가 곧 규칙이므로
+    나중 마이그레이션이 이기는 자리(익슈 뒤)에 둔다.
+    ⚠️ `노힐` · `하힐` 은 힐라의 것이라 힐데는 `노힐데` · `하힐데` · `익힐데` 다 —
+       겹치면 아래 `assertConsistent` 가 던진다.
+  */
+  for (const [sql, where] of [
+    [hildeSql, '보스 줄임말(힐데)'],
+    [limboBaldrixExtremeSql, '보스 줄임말(익림·익발)'],
+  ] as const) {
+    for (const tuple of tuplesAfter(sql, 'update public.boss_difficulties sn', where)) {
+      const f = fieldsOf(tuple, 2, where)
+      shortNames.set(
+        asString(f[0] as SqlValue, `${where}.id`),
+        asString(f[1] as SqlValue, `${where}.short_name`),
+      )
+    }
+  }
+
+  /*
     ── 줄임말 거두기 (2026-08-20) ──────────────────────────────────────────────
     나중 마이그레이션이 `short_name` 을 **null 로 덮으면** 그 엔트리는 줄임말이 없다.
     `null::text` 캐스트가 붙어 있어 리터럴 파서가 `null` 로 읽는다.
@@ -427,11 +484,11 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
   }
 
   const weeklyLimitExemptions = new Map<string, boolean>()
-  for (const tuple of tuplesAfter(
-    meilinSql,
-    'update public.boss_difficulties wl',
-    '12칸 면제',
-  )) {
+  for (const tuple of [
+    ...tuplesAfter(meilinSql, 'update public.boss_difficulties wl', '12칸 면제'),
+    // 힐데 — "주간 보스 처치 제한에 포함되지 않으며"(1.2.422 공지).
+    ...tuplesAfter(hildeSql, 'update public.boss_difficulties wl', '12칸 면제(힐데)'),
+  ]) {
     const f = fieldsOf(tuple, 2, '12칸 면제')
     weeklyLimitExemptions.set(
       asString(f[0] as SqlValue, '12칸 면제.id'),
@@ -439,10 +496,35 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
     )
   }
 
+  /*
+    챌린저스 월드 전용(`challengers_world_only`). 열과 값이 **같은 파일**에서 생긴다 — 힐데
+    마이그레이션이 열을 더하면서 힐데 3행과 메이린 2행을 true 로 적는다. 적히지 않은 보스는
+    열 기본값 그대로 false 다.
+  */
+  const challengersWorldOnly = new Map<string, boolean>()
+  for (const tuple of tuplesAfter(
+    hildeSql,
+    'update public.boss_difficulties cw',
+    '챌린저스 월드 전용',
+  )) {
+    const f = fieldsOf(tuple, 2, '챌린저스 월드 전용')
+    challengersWorldOnly.set(
+      asString(f[0] as SqlValue, '챌린저스 월드 전용.id'),
+      asBoolean(f[1] as SqlValue, '챌린저스 월드 전용.challengers_world_only'),
+    )
+  }
+
   // ── 17-2. 난이도 엔트리 ───────────────────────────────────────────────────
   const difficulties = [
     ...tuplesAfter(seed, 'insert into public.boss_difficulties', '난이도 엔트리'),
     ...tuplesAfter(meilinSql, 'insert into public.boss_difficulties', '난이도 엔트리(메이린)'),
+    // 힐데는 `cycle` 을 처음부터 `season` 으로 넣는다 — 주기 덮어쓰기가 필요 없다.
+    ...tuplesAfter(hildeSql, 'insert into public.boss_difficulties', '난이도 엔트리(힐데)'),
+    ...tuplesAfter(
+      limboBaldrixExtremeSql,
+      'insert into public.boss_difficulties',
+      '난이도 엔트리(익림·익발)',
+    ),
   ].map((tuple): DifficultyRow => {
     const f = fieldsOf(tuple, 10, '난이도 엔트리')
     const id = asString(f[0] as SqlValue, '난이도 엔트리.id')
@@ -466,8 +548,19 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
       shortName: shortNames.get(id) ?? null,
       // 열의 기본값과 같다 — 적히지 않은 보스는 12칸을 먹는다.
       countsTowardWeeklyLimit: weeklyLimitExemptions.get(id) ?? true,
+      // 열의 기본값과 같다 — 적히지 않은 보스는 어느 월드에서나 도전할 수 있다.
+      challengersWorldOnly: challengersWorldOnly.get(id) ?? false,
     }
   })
+  /*
+    ★ 오타 난 id 는 조용히 무시되면 안 된다 — 그 보스가 일반 월드 캐릭터의 동기화 면제를
+      잃지 않은 채(혹은 잃은 채) 상수만 기본값으로 남는다. 모르는 id 는 던진다.
+  */
+  for (const id of challengersWorldOnly.keys()) {
+    if (!difficulties.some((d) => d.id === id)) {
+      throw new Error(`챌린저스 월드 전용: 모르는 난이도 id — ${JSON.stringify(id)}`)
+    }
+  }
 
   // ── 17-3. 결정석 시세 ─────────────────────────────────────────────────────
   /*
@@ -498,6 +591,23 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
       pricePatch202609Sql,
       'insert into public.boss_crystal_prices (',
       '결정석 시세(2026-09 하향)',
+    ),
+    /*
+      힐데는 **0** 이다 — 미상(`null`)이 아니라 "결정석이 나오지 않는다"는 공지 사실이다.
+      0 과 null 은 화면에서 다르게 읽힌다(`null` = 가격 미확인, 0 = 결정석 없음).
+    */
+    ...tuplesAfter(hildeSql, 'insert into public.boss_crystal_prices (', '결정석 시세(힐데)'),
+    // 익림·익발은 **미상(null)** 행이다. 확인되면 새 효력 시각 행으로 얹힌다(R3).
+    ...tuplesAfter(
+      limboBaldrixExtremeSql,
+      'insert into public.boss_crystal_prices (',
+      '결정석 시세(익림·익발)',
+    ),
+    // 1.2.420 맞바꿈(익카 ↔ 하유피). 2026-10-22 10:00 KST 부터.
+    ...tuplesAfter(
+      pricePatch20261022Sql,
+      'insert into public.boss_crystal_prices (',
+      '결정석 시세(2026-10-22 1.2.420)',
     ),
   ].map((tuple): PriceRow => {
     const f = fieldsOf(tuple, 5, '결정석 시세')
@@ -608,6 +718,18 @@ export async function parseBossMaster(migrationsDir: string): Promise<BossMaster
       '보스 별칭(익슈)',
     ),
     '보스 별칭(익슈)',
+  )
+  pushAliases(
+    tuplesAfter(hildeSql, 'insert into public.boss_aliases (', '보스 별칭(힐데)'),
+    '보스 별칭(힐데)',
+  )
+  pushAliases(
+    tuplesAfter(
+      limboBaldrixExtremeSql,
+      'insert into public.boss_aliases (',
+      '보스 별칭(익림·익발)',
+    ),
+    '보스 별칭(익림·익발)',
   )
 
   assertConsistent({ bosses, difficulties, prices, aliases })

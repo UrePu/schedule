@@ -61,8 +61,18 @@ export interface WeeklyIncomeTotals {
   readonly totalIncomeMeso: MesoOrUnknown;
   /** 주간+월간 클리어 수. **일간은 세지 않는다.** */
   readonly clearCount: number;
-  /** 그중 주간 보스. 12 상한과 비교하는 값이다(월간은 카운터 밖). */
+  /**
+   * 그중 주간 보스 — **수익 라벨용, 시즌 포함**(뷰가 season → weekly 로 접는다).
+   * ⚠️ 12칸 분자로 쓰지 말 것(12 + 시즌 = `13/12`). 카드 · `!결정석` 의 분자는 같은 모집단에서
+   *    시즌만 뺀 `CrystalIncomeSummary.weeklyLimitClearCount` 다.
+   */
   readonly weeklyClearCount: number;
+  /**
+   * 그중 월간 보스. 뷰의 `monthly_clear_count` 그대로다 — `clearCount − weeklyClearCount` 로
+   * 구하지 않는다. 뺄셈은 일간·시즌의 접힘 규칙에 기대고, 그 규칙이 바뀌면 다른 주기가
+   * 월간으로 새어 든다.
+   */
+  readonly monthlyClearCount: number;
   /** 가격 미확인 건수. 합계에서 빠져 있다. */
   readonly unknownPriceCount: number;
   /** 12 상한을 넘긴 클리어 건수. 뷰가 세어 준다. */
@@ -149,7 +159,13 @@ export interface CharacterIncome {
   readonly incomeMeso: MesoOrUnknown;
   /** 주간+월간 클리어 수. **일간은 세지 않는다.** */
   readonly clearCount: number;
+  /** (나) 수익 라벨용 주간 클리어 — **시즌 포함**. 12칸 분자로 쓰지 말 것. */
   readonly weeklyClearCount: number;
+  /**
+   * (가) **12칸 판정용** 주간 클리어 — 시즌 제외(`weeklyLimitClearCount`). 캐릭터 소계의
+   * `주간 보스 N/12` · 남은 칸 · "13번째 주간 보스는 입장 불가" 경고가 이 값을 쓴다.
+   */
+  readonly weeklyLimitClearCount: number;
   readonly monthlyClearCount: number;
   readonly unknownPriceCount: number;
   readonly weeklyOverLimitCount: number;
@@ -504,6 +520,14 @@ export interface WeeklyBossSlots {
   readonly perCharacterLimit: number | null;
   /** 추적 0명이거나 상한을 모르면 `null`. **`0` 이 아니다** (분모 없음 ≠ 상한 0). */
   readonly limitTotal: number | null;
+  /**
+   * **추적 캐릭터만**의 12칸 소비 클리어 합, 시즌 제외(`weeklyLimitClearCount`).
+   *
+   * ⚠️ 카드 · `!결정석` 의 `주간 N건 / limitTotal` 분자는 **이 값이 아니다** — 그쪽은
+   *    `CrystalIncomeSummary.weeklyLimitClearCount`(전 캐릭터 모집단)다. 이 값으로 바꿨더니
+   *    미추적 캐릭터의 클리어가 분자에서 빠져, 같은 주 `주간 135건`(금액·주차 내역) 옆에서
+   *    `123건 / 132건` 을 말했다(2026-12-18 교차 검증). 모집단은 금액 라벨과 같아야 한다.
+   */
   readonly clearedTotal: number;
 }
 
@@ -514,7 +538,18 @@ export interface CrystalIncomeSummary {
   readonly crystalIncomeMeso: MesoOrUnknown;
   readonly dropIncomeMeso: MesoOrUnknown;
   readonly totalIncomeMeso: MesoOrUnknown;
+  /** (나) 수익 라벨 — `clearCount` 는 시즌을 접어 넣은 전 캐릭터 주간 건수("주간 N건"). */
   readonly weekly: CrystalCycleTally;
+  /**
+   * (가) **12칸 분자** — `weekly.clearCount` 에서 **같은 모집단**(전 캐릭터, 추적 여부 무관)의
+   * 그 주 시즌 클리어 수만 뺀 값(`weeklyLimitClearCount`, 2026-12-18). 분모(`slots.limitTotal`)
+   * 가 있을 때 `주간 N건 / 추적×12건` 의 N 이 이 값이다.
+   *
+   * ★ 바꾼 것은 **시즌을 빼는 것뿐**이다. 미추적 캐릭터의 클리어는 그대로 들어 있다 — 금액
+   *   라벨과 모집단이 같아야 한다(`slots.clearedTotal` 머리말의 ⚠️). 그래서 분모가 추적
+   *   캐릭터만 세는 탓에 100% 를 넘을 수 있는 것도 예전 그대로다.
+   */
+  readonly weeklyLimitClearCount: number;
   /**
    * `monthly` 가 어느 **달**의 집계인가 (`2026-08`). 2026-08-20 발주자 지시로 월간 보스는
    * 주차가 아니라 달 단위로 센다 — *"저번주에 월간 잡은걸 안보여주면 어떡함"*.

@@ -1227,8 +1227,13 @@ async function assertWeeklyPlanSlotAvailable(
   const boss = getBossEntry(bossDifficultyId);
   // 없는 보스는 여기서 판정하지 않는다 — DB 함수의 FK 가 더 정확한 오류를 낸다.
   if (boss === undefined) return;
-  // ★ 월간(검은 마법사)·일간은 12개 카운터 밖이다 (§1). 뷰의 판정식과 같은 한 줄.
-  if (boss.cycle !== "weekly") return;
+  /*
+    ★ 월간(검은 마법사)·일간·시즌(힐데)은 12개 카운터 밖이다 (§1). 뷰의 판정식
+      `cycle = 'weekly' AND counts_toward_weekly_limit` 과 **같은 두 조건**이다 — 주기만 보면
+      "주간인데 12칸 면제"인 보스가 생기는 날 그 켜기를 13번째로 잘못 막는다(§1: 12칸 판정은
+      플래그를 읽고 주기만으로 하지 않는다).
+  */
+  if (boss.cycle !== "weekly" || !boss.countsTowardWeeklyLimit) return;
 
   /*
     ★ 같은 보스의 **다른 난이도**까지 함께 읽는다(R4, 2026-10-26). 게임은 한 주에 한 보스의

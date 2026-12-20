@@ -38,7 +38,7 @@ import { tallyPlanConflicts } from "./plan-conflict";
  *    하는 이유는 그 "잠깐" 동안 사용자가 보는 것이 이 값이기 때문이다.
  */
 
-/** 12개 카운터에 들어가는 주기. 뷰의 `cycle = 'weekly'` 필터와 같은 한 줄. */
+/** 12개 카운터에 들어가는 주기. 뷰 필터의 앞 조건(`cycle = 'weekly'`) — 플래그와 함께 쓴다. */
 const WEEKLY_CYCLE = "weekly";
 
 /**
@@ -65,7 +65,13 @@ export function recountProgress(
   );
 
   const active = tracked.filter((plan) => plan.isActive);
-  const activeWeekly = active.filter((plan) => plan.cycle === WEEKLY_CYCLE);
+  /*
+    뷰의 `cycle = 'weekly' AND counts_toward_weekly_limit` 과 같은 두 조건. 주기만 보면
+    "주간인데 12칸 면제"인 보스가 생기는 날 낙관적 칸 수가 뷰보다 하나 많아진다(§1).
+  */
+  const activeWeekly = active.filter(
+    (plan) => plan.cycle === WEEKLY_CYCLE && plan.countsTowardWeeklyLimit,
+  );
 
   // repo `tallyTrackedPlans()` — 켜져 있는 것만 센다.
   const plannedTotal = active.length;

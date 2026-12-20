@@ -34,7 +34,11 @@ import {
   fetchPartyBosses,
   fetchPartyMembers,
 } from "@/features/schedule/data";
-import { crystalShareMeso } from "@/features/schedule/lib/crystal";
+import {
+  crystalShareMeso,
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
 import { buildDayRows } from "@/features/schedule/lib/overlay-layout";
 /*
   ★ 소요 시간 기본값은 **상수 하나**를 함께 읽는다. 예전에는 이 파일이 30 을 따로
@@ -694,10 +698,12 @@ export function PlanRunDialog({
                     <span className="text-caption text-ink-muted">
                       결정석 (솔로 기준가)
                     </span>
+                    {/* 가격이 정확히 0 인 보스는 숫자 0 대신 `결정석 없음` — 미확인(null)과 다른 상태다. */}
                     <MesoAmount
                       value={boss.crystalPriceMeso}
                       compact
                       tone="muted"
+                      zeroLabel={NO_CRYSTAL_LABEL}
                       className="text-body-sm"
                     />
                   </div>
@@ -709,6 +715,11 @@ export function PlanRunDialog({
                       value={shareMeso}
                       compact
                       tone="accent"
+                      zeroLabel={
+                        isNoCrystalPrice(boss.crystalPriceMeso)
+                          ? NO_CRYSTAL_LABEL
+                          : undefined
+                      }
                       className="text-body-sm font-semibold"
                     />
                   </div>

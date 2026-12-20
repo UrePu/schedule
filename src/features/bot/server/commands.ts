@@ -166,6 +166,7 @@ import {
   buildHomeworkCard,
   homeworkSummaryLine,
   HOMEWORK_MIN_LABEL,
+  isNoCrystalOnly,
   type HomeworkCard,
 } from "./homework-list";
 import { UNEXECUTED_RESULT } from "./command-log";
@@ -203,6 +204,11 @@ import {
   fetchPartyMembers,
 } from "@/features/schedule/server/schedule-repo";
 import { DEFAULT_DURATION_MINUTES } from "@/features/schedule/lib/run-defaults";
+import {
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
+import { getBossEntry } from "@/lib/boss-master";
 
 import {
   clearLinkFailures,
@@ -1786,7 +1792,16 @@ function remainingRow(
   */
   const cycle = item.cycle === "season" ? "(시즌)" : "";
   const who = showCharacter ? ` ${item.characterName}` : "";
-  return `${String(index + 1)}. ${item.shortName}${cycle}${who} ${formatMesoCompact(item.shareMeso)}`;
+  /*
+    ★ 결정석이 없는 보스(솔로 기준가 **정확히 0**, 예: 시즌 보스 힐데)는 맨 `0` 대신
+      `결정석 없음`. `formatMesoCompact(0)` 은 단위 없는 `"0"` 이라 줄 끝에서 뜻이 안 읽힌다.
+      판정은 몫이 아니라 마스터의 **가격**이다 — 보스 id 를 적지 않는다(`isNoCrystalPrice`).
+      합계 줄(`남은 N건 · 총액`)은 건드리지 않는다: 합계의 0 은 그냥 0 이다.
+  */
+  const amount = isNoCrystalPrice(getBossEntry(item.bossDifficultyId)?.crystalPriceMeso)
+    ? NO_CRYSTAL_LABEL
+    : formatMesoCompact(item.shareMeso);
+  return `${String(index + 1)}. ${item.shortName}${cycle}${who} ${amount}`;
 }
 
 /**
@@ -2131,9 +2146,16 @@ async function handleRemainingForCharacter(
       있어야 "최대"가 무엇의 최대인지 읽힌다. 금액 뒤에 시간을 끼우면 `/ 최대 45억` 이
       시간의 최대처럼 읽힌다. 0 개일 때는 이 줄 자체가 안 나간다(아래 빈 분기).
   */
+  /*
+    ★ 남은 것이 **전부 결정석 없는 보스**(가격 정확히 0, 예: 힐데)면 금액 자리에 맨 `0` 대신
+      `결정석 없음`(2026-12-18) — 아래 빈 분기 주석대로 맨 `0` 은 잘린 금액처럼 읽힌다.
+      그때 최대치도 0 이면 `/ 최대 0` 조각은 뺀다: 벌 수 있는 결정석이 없다는 말을 이미 했고,
+      `최대 0` 은 같은 오해를 한 번 더 부른다. 가격 미확인이 섞이면 기존 표기 그대로다.
+  */
+  const noCrystalOnly = isNoCrystalOnly(remaining);
   const summaryLine = [
-    `남은 ${String(remaining.items.length)}개 · ${formatApproxDuration(remaining.totalMinutes)} · ${formatMesoCompact(remaining.totalMeso)}`,
-    potential === null
+    `남은 ${String(remaining.items.length)}개 · ${formatApproxDuration(remaining.totalMinutes)} · ${noCrystalOnly ? NO_CRYSTAL_LABEL : formatMesoCompact(remaining.totalMeso)}`,
+    potential === null || (noCrystalOnly && potential.potentialMeso === 0)
       ? null
       : `최대 ${formatMesoCompact(potential.potentialMeso)}`,
   ]
@@ -2772,8 +2794,12 @@ function remainingLines(remaining: RemainingSummary): readonly string[] {
     ★ 남은 시간도 붙인다(2026-10-21) — 같은 `fetchRemainingBosses` 결과라 `!숙제` 카드
       머리의 시간과 **같은 수**다. 줄을 늘리지 않고 같은 줄 끝에 한 조각만 더한다.
   */
+  // 남은 것이 전부 결정석 없는 보스면 맨 `0` 대신 `결정석 없음`(`isNoCrystalOnly` — 미확인이 섞이면 그대로).
+  const amount = isNoCrystalOnly(remaining)
+    ? NO_CRYSTAL_LABEL
+    : formatMesoCompact(remaining.totalMeso);
   return [
-    `이번 주 남은 ${String(remaining.items.length)}건 · ${formatMesoCompact(remaining.totalMeso)} · ${formatApproxDuration(remaining.totalMinutes)}`,
+    `이번 주 남은 ${String(remaining.items.length)}건 · ${amount} · ${formatApproxDuration(remaining.totalMinutes)}`,
   ];
 }
 
@@ -2866,15 +2892,25 @@ async function handleCrystal(
   const amount = (value: number | null) =>
     value === null ? "미확인" : formatMesoCompact(value);
 
+  /*
+    ★ `slotCount` — 분모(`total`)와 짝을 이루는 분자. 주간은 **12칸 카운트**
+      (`summary.weeklyLimitClearCount` — `tally.clearCount` 와 **같은 전 캐릭터 모집단**에서
+      그 주 시즌 클리어만 뺀 값)를 넘긴다. `tally.clearCount` 는 수익 라벨용이라 시즌을 접어
+      넣은 값이고, 그대로 `/ 추적×12` 에 붙이면 12 + 힐데가 상한을 넘겨 보인다(2026-12-18).
+      ⚠️ 추적 캐릭터로 좁히지 않는다(`slots.clearedTotal` 이 아니다). 좁혔더니 미추적 캐릭터의
+         클리어가 빠져, 바로 아래 금액·웹의 `주간 135건` 옆에서 `123건 / 132건` 을 말했다.
+      분모가 없을 때는 라벨이므로 시즌 포함 건수를 그대로 쓴다. 월간은 둘이 같다.
+  */
   const cycleLines = (
     label: string,
     tally: { readonly clearCount: number; readonly incomeMeso: number | null },
     total: number | null,
     potentialMeso: number | null,
+    slotCount: number = tally.clearCount,
   ): readonly string[] => [
     total === null
       ? `${label} ${String(tally.clearCount)}건`
-      : `${label} ${String(tally.clearCount)}건 / ${String(total)}건`,
+      : `${label} ${String(slotCount)}건 / ${String(total)}건`,
     potentialMeso === null
       ? amount(tally.incomeMeso)
       : `${amount(tally.incomeMeso)} / 최대 ${amount(potentialMeso)}`,
@@ -2887,6 +2923,7 @@ async function handleCrystal(
         summary.weekly,
         summary.slots.limitTotal,
         potential?.weekly.potentialMeso ?? null,
+        summary.weeklyLimitClearCount,
       ),
       // 구분선 대신 빈 줄. 두 묶음을 가르는 데는 이걸로 충분하고 한 줄이 덜 든다.
       "",

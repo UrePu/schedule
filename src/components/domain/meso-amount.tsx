@@ -58,6 +58,14 @@ export interface MesoAmountProps
   tone?: MesoTone;
   /** 미확인 상태에 쓸 문구. */
   unknownLabel?: string;
+  /**
+   * 값이 **정확히 0** 일 때 숫자 대신 쓸 문구(예: `결정석 없음`). 넘기지 않으면 0 도 숫자다.
+   *
+   * ★ 기본값이 없는 이유: 이 컴포넌트는 합계·소계도 그린다. 합계의 0 은 "0 메소" 가 맞고,
+   *   보스 한 줄의 0 만 "결정석이 없다" 는 뜻이다. 어느 쪽인지는 부르는 쪽만 안다.
+   *   `null`(미확인, §1.3 D4)과는 다른 상태다 — 0 은 알려진 값이다.
+   */
+  zeroLabel?: string;
 }
 
 export function MesoAmount({
@@ -66,9 +74,27 @@ export function MesoAmount({
   suffix = true,
   tone = "default",
   unknownLabel = "미확인",
+  zeroLabel,
   className,
   ...props
 }: MesoAmountProps) {
+  if (value === 0 && zeroLabel !== undefined) {
+    return (
+      <span
+        title={`${zeroLabel} — 0 메소로 알려진 값이며 미확인이 아닙니다.`}
+        data-meso-state="zero"
+        /* 형제 칸과 줄 높이·정렬을 맞추려고 `tabular-nums` 를 남긴다(아래 미확인 분기와 같은 이유). */
+        className={cn(
+          "inline-flex items-center gap-1 text-ink-muted tabular-nums",
+          className,
+        )}
+        {...props}
+      >
+        {zeroLabel}
+      </span>
+    );
+  }
+
   if (value === null) {
     return (
       <span

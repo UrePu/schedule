@@ -675,6 +675,14 @@ export interface BossCatalogEntry {
    * 캐릭터를 "다 찼다"로 보고 건너뛰어 **정작 그 보스의 클리어를 못 받는다.**
    */
   readonly countsTowardWeeklyLimit: boolean;
+  /**
+   * ← `boss_difficulties.challengers_world_only`. **챌린저스 월드 캐릭터만** 도전할 수 있는가.
+   *
+   * 거의 언제나 `false` 다. `true` 는 공지가 챌린저스 전용이라고 적은 시즌 보스뿐이다
+   * (힐데 · 메이린). 시간별 동기화(`selectCandidates`)는 이 보스의 12/12 면제를 챌린저스 계열
+   * 캐릭터(`isChallengersWorld`)에게만 준다 — 일반 월드 캐릭터는 끝내 잡을 수 없다.
+   */
+  readonly challengersWorldOnly: boolean;
   /** ← `boss_aliases.alias` 목록. 봇/검색이 쓰는 별칭("하스우", "하카"). */
   readonly aliases: readonly string[];
 }

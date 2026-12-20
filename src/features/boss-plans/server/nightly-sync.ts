@@ -33,6 +33,7 @@ import "server-only";
 
 import { buildServerNexonContext } from "@/features/auth/server/nexon-proxy";
 import { sameBossClearKey } from "@/lib/domain/same-boss-clear";
+import { isChallengersWorld } from "@/lib/domain/world";
 import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
 import { kstDayKey, kstMoment } from "@/lib/time/kst-wallclock";
 import { getWeekKey } from "@/lib/time/week";
@@ -265,6 +266,8 @@ export interface Candidate {
  *   그래서 "이번 달 월간 계획도, 이번 주 면제 보스도 남지 않았을 때"만 건너뛴다.
  *   ⚠️ 월간은 **계획**으로, 면제 주간은 **마스터**로 판단한다. 이유는 아래 주석 참고 —
  *      계획은 동기화가 만드는 산출물이라 건너뛰기 판단에 쓰면 스스로를 막는다.
+ *   ⚠️ 챌린저스 전용 시즌 보스(힐데)의 면제는 **챌린저스 계열 월드 캐릭터에게만** 준다
+ *      (2026-12-18). 일반 월드 캐릭터는 그 보스를 끝내 잡을 수 없어 면제가 영원히 참이 된다.
  * ★ 일간은 추적 범위 밖이라(§1, 2026-08-18) 판단에 넣지 않는다.
  *
  * @param only 후보를 **한 사람 또는 한 캐릭터로 좁힌다**(2026-11-02). 봇 명령 갱신
@@ -322,7 +325,11 @@ export async function selectCandidates(
   */
   let trackedQuery = db
     .from("characters")
-    .select("id")
+    /*
+      `world_name` 은 챌린저스 전용 시즌 보스의 12/12 면제 판정에 쓴다(아래 면제 주석).
+      이미 하는 이 조회에 열만 더한다 — 새 왕복을 만들지 않는다.
+    */
+    .select("id,world_name")
     .eq("is_tracked", true)
     .is("missing_since", null)
     .not("ocid", "is", null);
@@ -357,6 +364,10 @@ export async function selectCandidates(
   const characterIds = trackedRows.slice(0, MAX_CHARACTERS).map((row) => row.id);
   if (characterIds.length === 0)
     return { candidates: [], skipped: 0, exemptBosses: 0, truncated };
+  /** 캐릭터 → 넥슨 `world_name`. 챌린저스 전용 면제 판정(`isChallengersWorld`)만 읽는다. */
+  const worldById = new Map(
+    trackedRows.map((row) => [row.id, row.world_name] as const),
+  );
 
   const sourceResult = await db
     .from("v_character_sync_source")
@@ -450,23 +461,45 @@ export async function selectCandidates(
     ★ 다 잡고 나면 조건이 거짓이 되어 건너뛰기가 **스스로 돌아온다.** 메이린 입장이
       끝나(2026-09-16) 마스터에서 released 가 내려가면 집합이 비고 예전 동작 그대로다.
   */
+  /*
+    ── 챌린저스 전용 시즌 보스는 **챌린저스 캐릭터에게만** 면제다 (2026-12-18) ──────
+    위 규칙("면제 보스가 존재하고 이 캐릭터가 이번 주 아직 안 잡았다")은 **누구나 잡을 수
+    있는 보스**일 때만 스스로 꺼진다. 힐데(1.2.422)는 공지상 "챌린저스 월드에서만 도전이
+    가능합니다" 이고 메이린도 챌린저스 전용이었다. 일반 월드 캐릭터는 끝내 잡을 수 없으니
+    "아직 안 잡았다"가 **시즌 내내 참**이고, 12칸이 찬 캐릭터가 매시 :50 마다 불린다.
+
+      실측(2026-12-18, 읽기 전용): 추적 66명 중 지난주 12/12 도달 38명, 그중 챌린저스 0명.
+      → 잡을 수 없는 보스 하나 때문에 일반 월드 캐릭터에 최대 38 × 24 = **912콜/일**.
+        그중 월간 계획이 남아 어차피 불리는 22명을 빼면 **이 면제만으로** 불리는 캐릭터는
+        16명(최대 384콜/일, 한 키에 최대 4명 → +96콜/일)이고, 이 규칙 뒤로는 0명이다.
+
+    ★ **왜 계획이 아니라 월드인가.** "그 보스 계획이 있는 캐릭터만" 으로 좁히면 위에 적은
+      닭과 달걀이 그대로 돌아온다 — 12/12 라 안 불리면 계획이 안 생기고, 계획이 없으니 안
+      불린다. 월드는 동기화의 산출물이 아니라 **캐릭터의 사실**이라 그 고리가 없다.
+    ★ 사실은 마스터가 소유한다(`challengers_world_only` — 공지가 적은 값). 월드 판정은
+      `isChallengersWorld` 하나뿐이다(`챌린저스` · `챌린저스2` …). 문자열을 여기 다시 적지 않는다.
+    ★ **보스 단위**로 판정한다(위 ★ 와 같은 이유): 그 보스의 출시된 시즌 난이도가 **모두**
+      챌린저스 전용일 때만 그 보스가 챌린저스 전용이다. 한 난이도라도 열려 있으면 누구나
+      그 보스를 잡을 수 있으므로 예전처럼 모두에게 면제다.
+  */
   const { getBossCatalog } = await import("@/lib/boss-master");
-  const exemptBossIds = new Set(
-    getBossCatalog(now)
-      .filter(
-        (entry) =>
-          entry.released &&
-          /*
-            ★ 판정이 `cycle === "season"` 으로 **간단해졌다**(2026-08-26). 예전에는
-              "주간인데 12칸 면제"라는 두 조건이었는데, 시즌이 별도 주기가 되면서
-              그 조합이 곧 주기 하나로 표현된다. 12칸 면제 플래그는 그대로 남아 있지만
-              여기서 쓸 이유가 없다 — 여기서 묻는 것은 "12칸이 차도 더 갈 수 있는가"이고
-              그 답은 주기가 준다.
-          */
-          entry.cycle === "season",
-      )
-      .map((entry) => entry.bossId),
-  );
+  /** 면제 보스(`bossId`) → 챌린저스 전용인가. */
+  const exemptBossChallengersOnly = new Map<string, boolean>();
+  for (const entry of getBossCatalog(now)) {
+    if (!entry.released) continue;
+    /*
+      ★ 판정이 `cycle === "season"` 으로 **간단해졌다**(2026-08-26). 예전에는
+        "주간인데 12칸 면제"라는 두 조건이었는데, 시즌이 별도 주기가 되면서
+        그 조합이 곧 주기 하나로 표현된다. 12칸 면제 플래그는 그대로 남아 있지만
+        여기서 쓸 이유가 없다 — 여기서 묻는 것은 "12칸이 차도 더 갈 수 있는가"이고
+        그 답은 주기가 준다.
+    */
+    if (entry.cycle !== "season") continue;
+    exemptBossChallengersOnly.set(
+      entry.bossId,
+      (exemptBossChallengersOnly.get(entry.bossId) ?? true) && entry.challengersWorldOnly,
+    );
+  }
 
   /** 이번 주에 이미 잡은 (캐릭터, 면제 **보스**). 난이도는 접는다. */
   const exemptDone = new Set<string>();
@@ -474,13 +507,22 @@ export async function selectCandidates(
     if (row.character_id === null) continue;
     const entry = cycles.get(row.boss_difficulty_id);
     if (entry === undefined) continue;
-    if (!exemptBossIds.has(entry.bossId)) continue;
+    if (!exemptBossChallengersOnly.has(entry.bossId)) continue;
     exemptDone.add(`${row.character_id}:${entry.bossId}`);
   }
 
-  /** 이 캐릭터에게 아직 안 잡은 면제 보스가 남았는가. */
-  const hasExemptRemaining = (characterId: string): boolean =>
-    [...exemptBossIds].some((bossId) => !exemptDone.has(`${characterId}:${bossId}`));
+  /**
+   * 이 캐릭터에게 아직 안 잡은 면제 보스가 남았는가 — **그 캐릭터가 잡을 수 있는 것만.**
+   * 챌린저스 전용 보스는 챌린저스 계열 월드 캐릭터에게만 센다(위 주석).
+   */
+  const hasExemptRemaining = (characterId: string): boolean => {
+    const onChallengers = isChallengersWorld(worldById.get(characterId));
+    return [...exemptBossChallengersOnly].some(
+      ([bossId, challengersOnly]) =>
+        (!challengersOnly || onChallengers) &&
+        !exemptDone.has(`${characterId}:${bossId}`),
+    );
+  };
 
   /*
     이번 달에 이미 기록된 (캐릭터, 월간 **보스**).
@@ -551,7 +593,12 @@ export async function selectCandidates(
     });
   }
 
-  return { candidates, skipped, exemptBosses: exemptBossIds.size, truncated };
+  return {
+    candidates,
+    skipped,
+    exemptBosses: exemptBossChallengersOnly.size,
+    truncated,
+  };
 }
 
 /**

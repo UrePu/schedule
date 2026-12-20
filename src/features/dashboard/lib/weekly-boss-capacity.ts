@@ -39,10 +39,40 @@
 
 import type { CharacterChecklist } from "@/features/boss-plans/types";
 
-/** 결정석 원장이 센 캐릭터 한 명의 이번 주 주간 클리어. ← `v_weekly_crystal_income_by_character` */
+/**
+ * **12칸을 먹은** 주간 클리어 수 = `weekly_clear_count − season_clear_count` (음수는 0).
+ *
+ * ── 왜 빼는가 (2026-12-18) ──────────────────────────────────────────────────
+ * 수익 뷰(`20260826120000_season_income_merges_into_weekly.sql`)는 발주 지시 *"시즌 수익은
+ * 주간에 합쳐"* 대로 그룹 키에서 season → weekly 로 접는다. 그래서 `weekly_clear_count` 에는
+ * **시즌 클리어가 섞여 있다** — 금액 라벨("주간 N건")로는 맞지만 12칸 분자로 쓰면 12 + 시즌
+ * 보스가 `13/12` 가 된다(실측: 2026-W36 킴잔델 13 · W37 김치맛코젤 13 — 둘 다 메이린 포함).
+ *
+ * ── 이 뺄셈이 정확한 전제 — **"12칸 면제는 시즌뿐"** ─────────────────────────
+ * 12칸 판정은 `cycle='weekly' AND counts_toward_weekly_limit` 이다. 위 접은 값에서 시즌을
+ * 빼면 `cycle='weekly'` 클리어가 남으므로, **주간 주기인데 면제인 보스가 없을 때만** 두 값이
+ * 같다. 그 전제는 마이그레이션 자기검증이 지킨다:
+ *   `20261218120000_season_boss_hilde.sql` — "시즌이 아닌 보스 %건이 12칸 면제로 표시됐습니다".
+ * 라이브 실측(2026-12-18): 주간 스냅샷 클리어 중 마스터가 면제인 행 0건.
+ * ⚠️ 그 자기검증을 지우거나 "주간인데 면제"인 보스를 들이는 날, 이 뺄셈은 틀린다 — 그때는
+ *    뷰에 12칸 카운트 열을 맨 뒤에 더하는 쪽으로 옮겨야 한다.
+ */
+export function weeklyLimitClearCount(
+  weeklyClearCount: number,
+  seasonClearCount: number,
+): number {
+  return Math.max(toNonNegative(weeklyClearCount) - toNonNegative(seasonClearCount), 0);
+}
+
+/**
+ * 결정석 원장이 센 캐릭터 한 명의 이번 주 주간 클리어. ← `v_weekly_crystal_income_by_character`
+ *
+ * ★ 이 값은 **12칸 판정용**이다 — 시즌 클리어를 뺀 수(`weeklyLimitClearCount`). 수익 라벨의
+ *   "주간 N건"(시즌 포함)과 다른 숫자다.
+ */
 export interface WeeklyBossClearRow {
   readonly characterId: string;
-  readonly weeklyClearCount: number;
+  readonly weeklyLimitClearCount: number;
   /** ← `weekly_sell_limit`. **상한의 1순위 출처**다. */
   readonly weeklySellLimit: number | null;
 }
@@ -135,7 +165,7 @@ export function buildWeeklyBossCapacity(
     clearedByCharacter.set(
       row.characterId,
       (clearedByCharacter.get(row.characterId) ?? 0) +
-        toNonNegative(row.weeklyClearCount),
+        toNonNegative(row.weeklyLimitClearCount),
     );
   }
 

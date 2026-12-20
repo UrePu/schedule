@@ -38,13 +38,18 @@ import { josa } from "@/lib/text/josa";
  * 통과하면 `null` 을 돌려준다.
  *
  * 서버 가드와 **같은 네 분기**다:
- * 1. 주간이 아니면 통과 — 월간·일간은 12 카운터 밖이다(§1).
+ * 1. 12칸을 먹는 주간이 아니면 통과 — 월간·일간·시즌(12칸 면제)은 카운터 밖이다(§1).
  * 2. 이미 켜져 있으면 통과 — 슬롯을 새로 먹지 않는다.
  * 3. 진행 상황이 없으면 통과 — 계획이 한 줄도 없다는 뜻이라 상한에 닿을 수 없다.
  * 4. `plannedWeekly < weeklyLimit` 이면 통과, 아니면 거절.
  */
 export function weeklySlotBlockReason(input: {
   readonly cycle: BossCycle;
+  /**
+   * 마스터의 12칸 플래그(`boss_difficulties.counts_toward_weekly_limit`). **필수**다 —
+   * 12칸 판정은 주기만으로 하지 않는다(§1). 서버 가드·진행 뷰와 같은 두 조건이 된다.
+   */
+  readonly countsTowardWeeklyLimit: boolean;
   readonly bossDisplayName: string;
   readonly isAlreadyActive: boolean;
   /**
@@ -57,7 +62,7 @@ export function weeklySlotBlockReason(input: {
 }): string | null {
   const { cycle, bossDisplayName, isAlreadyActive, progress } = input;
 
-  if (cycle !== "weekly") return null;
+  if (cycle !== "weekly" || !input.countsTowardWeeklyLimit) return null;
   if (isAlreadyActive) return null;
   if (input.sameBossAlreadyActive === true) return null;
   if (progress === null) return null;

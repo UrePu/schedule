@@ -20,8 +20,16 @@ import type {
   RemainingBossScope,
   RemainingSummary,
 } from "@/features/bot/server/bot-repo";
-import { remainingSummaryText } from "@/features/bot/server/homework-list";
+import {
+  isNoCrystalOnly,
+  remainingSummaryText,
+} from "@/features/bot/server/homework-list";
 import { resetLabel } from "@/features/bot/server/shared";
+import {
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
+import { getBossEntry } from "@/lib/boss-master";
 import { formatApproxDuration } from "@/lib/domain/boss-duration-distribute";
 import { formatMesoCompact } from "@/lib/utils";
 import type { BossDifficultyTier } from "@/types/domain";
@@ -105,13 +113,22 @@ export interface HomeworkCardViewBoss {
    * 둘이면 계산과 표시가 갈라진다.
    */
   readonly partySize: number;
+  /**
+   * 결정석이 **없는** 보스인가 — 솔로 기준가가 정확히 0(`isNoCrystalPrice`, 예: 시즌 보스 힐데).
+   * 켜져 있으면 웹 말풍선이 `1인당 0` 대신 `결정석 없음` 을 쓴다. 판정을 서버에서 해 두는
+   * 이유: 착지 화면(클라이언트)이 보스 마스터 상수 전체를 번들에 싣지 않게.
+   */
+  readonly noCrystal: boolean;
 }
 
 export interface HomeworkCardViewRow {
   readonly characterName: string;
   /** `3건` */
   readonly countLabel: string;
-  /** `12억 3,456만` */
+  /**
+   * `12억 3,456만`. 그 캐릭터의 남은 것이 전부 결정석 없는 보스(가격 정확히 0)면
+   * `결정석 없음`(`isNoCrystalOnly` — 평문 요약 줄과 같은 판정, 2026-12-18).
+   */
   readonly mesoLabel: string;
   /**
    * `약 1시간 20분` — 이 캐릭터의 남은 보스 어림 분 합(2026-10-21). 웹 착지 화면만 쓴다.
@@ -152,7 +169,10 @@ export interface HomeworkCardView {
    *   795px 이라 글자 영역 1094px 안이다(실측 근거는 `HEAD_FONT_SIZE` 머리말).
    */
   readonly headCountLabel: string;
-  /** 그림 머리의 **뒤쪽**. `151억 5,610만`. 위 `headCountLabel` 과 한 줄에 선다. */
+  /**
+   * 그림 머리의 **뒤쪽**. `151억 5,610만`. 위 `headCountLabel` 과 한 줄에 선다.
+   * 남은 것이 전부 결정석 없는 보스면 `결정석 없음` — `summary` 의 금액 조각과 같은 글자다.
+   */
   readonly headMesoLabel: string;
   /**
    * 그림 머리의 **셋째 조각** — `약 31시간 5분`(2026-10-21, *"!숙제에도 대략적으로 보게
@@ -240,7 +260,23 @@ export function buildHomeworkCardViewFromRemaining(
     .map((entry) => ({
       characterName: entry.characterName,
       countLabel: `${String(entry.bosses.length)}건`,
-      mesoLabel: formatMesoCompact(entry.meso),
+      /*
+        ★ 이 캐릭터의 남은 것이 전부 결정석 없는 보스(가격 정확히 0, 예: 챌린저스 캐릭터의
+          힐데)면 맨 `0` 대신 `결정석 없음`.
+        ⚠️ **가격 미확인 보스는 `items` 에 아예 없다** — `fetchRemainingBosses` 가 건수
+           (`unknownCount`)로만 세고 목록에서는 뺀다(§1.3 D4). 그래서 줄의 `bosses` 만 보면
+           힐데 + 미확인이 남은 캐릭터도 "전부 결정석 없음"으로 보이고, 머리 줄(`1건 · 0`)과
+           어긋난다. 미확인 건수는 **카드 전체**로만 오므로(캐릭터별 건수는 모형에 없다)
+           카드에 미확인이 하나라도 있으면 줄 판정도 라벨을 쓰지 않는다 — 보수적으로 기존
+           표기(`0`)에 머문다. 머리 줄의 판정(`isNoCrystalOnly(remaining)`)과 같은 조건이다.
+      */
+      mesoLabel: isNoCrystalOnly({
+        items: entry.bosses,
+        totalMeso: entry.meso,
+        unknownCount: remaining.unknownCount,
+      })
+        ? NO_CRYSTAL_LABEL
+        : formatMesoCompact(entry.meso),
       durationLabel: formatApproxDuration(entry.minutes),
       durationMinutes: entry.minutes,
       bosses: entry.bosses.map((boss) => ({
@@ -251,6 +287,9 @@ export function buildHomeworkCardViewFromRemaining(
         isSeason: boss.cycle === "season",
         shareMeso: boss.shareMeso,
         partySize: boss.defaultPartySize,
+        noCrystal: isNoCrystalPrice(
+          getBossEntry(boss.bossDifficultyId)?.crystalPriceMeso,
+        ),
       })),
     }));
 
@@ -267,9 +306,14 @@ export function buildHomeworkCardViewFromRemaining(
       totalCount,
       remaining.totalMeso,
       remaining.totalMinutes,
+      // `homeworkSummaryLine` 과 같은 판정이어야 글자가 같다(위 ⚠️).
+      isNoCrystalOnly(remaining),
     ),
     headCountLabel: `${String(totalCount)}건`,
-    headMesoLabel: formatMesoCompact(remaining.totalMeso),
+    // `summary` 의 금액 조각과 같은 판정·같은 글자(2026-12-18).
+    headMesoLabel: isNoCrystalOnly(remaining)
+      ? NO_CRYSTAL_LABEL
+      : formatMesoCompact(remaining.totalMeso),
     headDurationLabel: formatApproxDuration(remaining.totalMinutes),
     totalMinutes: remaining.totalMinutes,
     /*

@@ -9,6 +9,10 @@ import {
   MesoAmount,
 } from "@/components/domain";
 import { Button } from "@/components/ui";
+import {
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
 import { cn } from "@/lib/utils";
 import type { BossCycle } from "@/types/domain";
 
@@ -240,11 +244,15 @@ export function ClearEditRow({
       {/* ⑤ 내 몫 — 읽기 전용. DB 스냅샷을 그대로 옮긴다. */}
       <div className="flex items-center justify-between gap-2 sm:justify-end">
         <span className="text-caption text-ink-muted sm:sr-only">내 몫</span>
+        {/* 결정석이 없는 보스(스냅샷 솔로 기준가 정확히 0)는 0 대신 `결정석 없음`. */}
         <MesoAmount
           value={clear.shareMeso}
           compact
           suffix={false}
           tone="accent"
+          zeroLabel={
+            isNoCrystalPrice(clear.basePriceMeso) ? NO_CRYSTAL_LABEL : undefined
+          }
           className="text-body-sm font-semibold"
         />
       </div>

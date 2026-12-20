@@ -142,6 +142,29 @@ and are assumed throughout the codebase.
     like `20261102120000_retire_meilin.sql` (`released`, plan tombstones, bundle cleanup) **plus** an
     entry in `MANIFEST_FILES` and a parse block in `scripts/gen-boss-master/lib/parse.ts`, then
     `pnpm boss-master`.
+    **The current season boss is 힐데** (1.2.422, 2026-12-17 — `20261218120000_season_boss_hilde.sql`;
+    NEXON name `시즌 보스 힐데`, normal/hard/extreme at Lv 270/280/285). Per the notice it is
+    12-slot exempt, **solo only** (`max_party = 1`), **Challengers World only**, and once per week
+    *per 명의*. **Its crystal price is `0`, not `null`**: the notice says a clear yields no crystal,
+    so 0 is a *known* value that sums as 0 — D4's `null` means *unknown* and is excluded. A per-boss
+    line shows that 0 as `결정석 없음` (`isNoCrystalPrice` in `features/schedule/lib/crystal.ts` —
+    the test is "price exactly 0", never a boss id); totals stay numeric. Entry closes
+    **2027-03-17 23:59 KST**: after that it needs a retire migration shaped like `retire_meilin`
+    (+ `MANIFEST_FILES`, parse block, `pnpm boss-master`), or the hourly sync keeps calling every
+    12/12 character that "has not cleared the season boss yet".
+    **The sync's 12/12 exemption for a `challengers_world_only` boss applies only to characters on a
+    Challengers world** (`isChallengersWorld`, `/^챌린저스\d*$/`). The reason is quota: a character
+    on a normal world can never clear it, so the exemption stayed true all season — measured
+    2026-12-18, 38 of 66 tracked characters were 12/12 and none were on Challengers, up to
+    912 calls/day (16 characters, ≤384/day, were called by this exemption alone — 0 after). Narrowing by *plan* instead is the chicken-and-egg already rejected in `nightly-sync.ts`.
+    **The 12-slot numerator excludes season clears; the income label `주간 N건` includes them.** The income
+    views fold season into weekly, so `weekly_clear_count` carries season — N/12, slots left and the 13th-boss
+    warning subtract `season_clear_count` (`weeklyLimitClearCount`, `dashboard/lib/weekly-boss-capacity.ts`).
+    Only season is removed: the card/`!결정석` numerator keeps the label's population (untracked characters
+    included). Narrowing it to tracked characters made `!결정석` say `123건 / 132건` beside `주간 135건`.
+    That subtraction assumes the season is the only exempt cycle, which the Hilde migration's self-check enforces.
+    **"Once per week per 명의" is not modeled** — the tracked Challengers characters are 2, owned by 2
+    different users, so the effect is 0 (2026-12-18).
   - Daily-boss crystals do **not** count toward the 12. A separate cap of 90/week covers
     daily + weekly + monthly combined, and that cap is **per NEXON account, not per world**
     (owner correction, 2026-08-18). The two caps never interfere: daily and weekly crystals

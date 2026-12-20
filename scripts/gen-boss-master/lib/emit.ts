@@ -78,6 +78,14 @@ export function emit(data: BossMasterData): string {
     '   * 밤 동기화가 그 캐릭터를 "다 찼다"로 보고 건너뛴다.',
     '   */',
     '  readonly countsTowardWeeklyLimit: boolean;',
+    '  /**',
+    '   * **챌린저스 월드 캐릭터만** 도전할 수 있는가(`challengers_world_only`). 거의 언제나 `false` 다.',
+    '   *',
+    '   * `true` 는 공지가 챌린저스 전용이라고 적은 시즌 보스뿐이다(힐데 · 메이린). 시간별 동기화는',
+    '   * 이 보스의 12/12 면제를 챌린저스 계열 캐릭터에게만 준다 — 일반 월드 캐릭터는 끝내 잡을 수',
+    '   * 없어 면제가 영원히 참이 되고 매시 콜을 태운다(2026-12-18 실측 최대 912콜/일).',
+    '   */',
+    '  readonly challengersWorldOnly: boolean;',
     '}',
     '',
     '/** ← `public.boss_crystal_prices` 한 행. 효력 시작 시각을 갖는 이력 행이다. */',
@@ -118,7 +126,7 @@ export function emit(data: BossMasterData): string {
   )
   for (const d of data.difficulties) {
     lines.push(
-      `  { id: ${str(d.id)}, bossId: ${str(d.bossId)}, koreanName: ${str(d.koreanName)}, difficulty: ${str(d.difficulty)}, cycle: ${str(d.cycle)}, maxParty: ${d.maxParty}, entryLevel: ${d.entryLevel}, released: ${String(d.released)}, nexonDifficulty: ${nullableStr(d.nexonDifficulty)}, sortOrder: ${d.sortOrder}, shortName: ${nullableStr(d.shortName)}, countsTowardWeeklyLimit: ${String(d.countsTowardWeeklyLimit)} },`,
+      `  { id: ${str(d.id)}, bossId: ${str(d.bossId)}, koreanName: ${str(d.koreanName)}, difficulty: ${str(d.difficulty)}, cycle: ${str(d.cycle)}, maxParty: ${d.maxParty}, entryLevel: ${d.entryLevel}, released: ${String(d.released)}, nexonDifficulty: ${nullableStr(d.nexonDifficulty)}, sortOrder: ${d.sortOrder}, shortName: ${nullableStr(d.shortName)}, countsTowardWeeklyLimit: ${String(d.countsTowardWeeklyLimit)}, challengersWorldOnly: ${String(d.challengersWorldOnly)} },`,
     )
   }
   lines.push('];', '')

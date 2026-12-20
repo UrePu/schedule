@@ -37,6 +37,7 @@ import "server-only";
  */
 
 import { ApiError } from "@/features/auth/server/http";
+import { weeklyLimitClearCount } from "@/features/dashboard/lib/weekly-boss-capacity";
 import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
 import type { BossCycle, MesoOrUnknown, WeekKey } from "@/types/domain";
 
@@ -257,6 +258,15 @@ export function buildCrystalIncomeSummary(
   potential: CrystalPotential | null,
   slotsInput: WeeklyBossSlots,
   /**
+   * 그 주 **전 캐릭터**(추적 여부 무관 · 캐릭터 미지정 포함)의 시즌 클리어 수 — 사용자·주 단위
+   * `v_weekly_crystal_income.season_clear_count` 와 같은 값이다. `summary.weeklyClearCount` 에
+   * 접혀 들어간 몫이라, 둘을 빼면 12칸 분자(`weeklyLimitClearCount`)가 된다.
+   * ⚠️ `v_weekly_income` 래퍼에는 이 열이 없어서, 호출부가 이미 읽는 캐릭터별 뷰
+   *    (`v_weekly_crystal_income_by_character`)의 **모든 행**을 더해 넘긴다 — 같은
+   *    `by_character_cycle` 에서 나온 합이라 사용자·주 뷰의 값과 같다.
+   */
+  weeklySeasonClearCount: number,
+  /**
    * 이번 **달**의 월간 보스 수익. 주차 버킷과 범위가 다르므로 별도 인자다.
    * 넘기지 않으면 예전처럼 주차 값이 쓰인다(옛 호출부 호환).
    */
@@ -284,6 +294,7 @@ export function buildCrystalIncomeSummary(
       dropIncomeMeso: 0,
       totalIncomeMeso: 0,
       weekly: EMPTY_TALLY,
+      weeklyLimitClearCount: 0,
       monthKey: month?.monthKey ?? null,
       monthly:
         month === undefined
@@ -330,6 +341,14 @@ export function buildCrystalIncomeSummary(
       incomeMeso: weeklyMeso,
       unknownPriceCount: summary.weeklyUnknownPriceCount,
     },
+    /*
+      ★ 12칸 분자 = 라벨 건수 − **같은 모집단**의 시즌 건수. 추적 캐릭터로 좁히지 않는다
+        (`CrystalIncomeSummary.weeklyLimitClearCount` 머리말 — 좁혔다가 되돌렸다, 2026-12-18).
+    */
+    weeklyLimitClearCount: weeklyLimitClearCount(
+      summary.weeklyClearCount,
+      weeklySeasonClearCount,
+    ),
     /*
       ★ **달 기준이다.** 주차 값(`summary.monthly*`)은 위 검산에만 쓰고 화면에는 내보내지
         않는다 — 목요일이 지났다고 이번 달에 잡은 검은 마법사가 사라지면 안 된다.

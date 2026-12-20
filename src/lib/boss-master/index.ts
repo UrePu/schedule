@@ -186,6 +186,7 @@ function buildSnapshot(at: number): CatalogSnapshot {
       // **소프트 상한**이다 (§1.3 D5). 화면은 경고만 하고 막지 않는다.
       maxParty: entry.maxParty,
       countsTowardWeeklyLimit: entry.countsTowardWeeklyLimit,
+      challengersWorldOnly: entry.challengersWorldOnly,
       // ★ `null` 은 0 이 아니라 **미확인**이다 (§1.3 D4).
       crystalPriceMeso: priceAt(entry.id, at),
       released: entry.released,

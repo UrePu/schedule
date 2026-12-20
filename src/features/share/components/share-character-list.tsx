@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { BossIcon } from "@/components/domain";
+import { NO_CRYSTAL_LABEL } from "@/features/schedule/lib/crystal";
 import type { HomeworkCardView } from "@/features/share/server/homework-card-view";
 import { cn, formatMesoCompact } from "@/lib/utils";
 
@@ -421,5 +422,9 @@ function ShareCharacterRow({ row }: { readonly row: Row }) {
 /** `하드 카링 · 3인 · 1인당 10억 2,600만` — 말풍선과 접근명이 **같은 문자열**을 쓴다. */
 function bossDetail(boss: Row["bosses"][number]): string {
   const name = boss.isSeason ? `${boss.koreanName} (시즌)` : boss.koreanName;
-  return `${name} · ${String(boss.partySize)}인 · 1인당 ${formatMesoCompact(boss.shareMeso)}`;
+  /* 결정석이 없는 보스는 `1인당 0` 이 아니라 `결정석 없음`(판정은 서버 — `noCrystal` 머리말). */
+  const amount = boss.noCrystal
+    ? NO_CRYSTAL_LABEL
+    : `1인당 ${formatMesoCompact(boss.shareMeso)}`;
+  return `${name} · ${String(boss.partySize)}인 · ${amount}`;
 }

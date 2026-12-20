@@ -129,8 +129,13 @@ export function IncomeEditDialog({
                      이 줄은 바로 옆의 `결정석 합계` 금액과 같은 **그 주의 원장**을 설명한다.
                      범위가 다른 두 숫자를 한 문장에 놓으면 합이 맞지 않는다.
                 */}
+                {/*
+                  (나) 수익 라벨 — 주간 건수는 옆 금액과 같은 모집단이라 시즌을 포함한다.
+                  월간은 뷰의 `monthly_clear_count` 그대로다. `clearCount − weeklyClearCount`
+                  뺄셈은 접힘 규칙(시즌·일간)에 기대어 다른 주기를 월간으로 새게 할 수 있다.
+                */}
                 결정석 합계 · 주간 보스 {totals.weeklyClearCount}건 · 월간 보스{" "}
-                {totals.clearCount - totals.weeklyClearCount}건
+                {totals.monthlyClearCount}건
               </span>
               <MesoAmount
                 value={totals.crystalIncomeMeso}
@@ -210,9 +215,14 @@ export function IncomeEditDialog({
               const key = income.characterId ?? income.characterName;
               const limit = income.weeklySellLimit;
               const overLimit = income.weeklyOverLimitCount > 0;
-              // "접근"의 기준은 상한 − 2 다. 12개째에 처음 알려 주면 이미 늦다.
+              /*
+                "접근"의 기준은 상한 − 2 다. 12개째에 처음 알려 주면 이미 늦다.
+                ★ 12칸 숫자는 **시즌을 뺀** `weeklyLimitClearCount`(가)다. 시즌 포함 값을 쓰면
+                  12 + 힐데가 `13/12` 로 찍히고 "0개 남았습니다" 경고가 거짓으로 뜬다.
+              */
+              const slotCount = income.weeklyLimitClearCount;
               const nearLimit =
-                !overLimit && limit > 0 && income.weeklyClearCount >= limit - 2;
+                !overLimit && limit > 0 && slotCount >= limit - 2;
 
               return (
                 <section
@@ -232,7 +242,7 @@ export function IncomeEditDialog({
                       </h3>
                       <span className="text-caption text-ink-muted">
                         {income.worldName ?? "월드 미상"} · 주간 보스{" "}
-                        {income.weeklyClearCount}/{limit}
+                        {slotCount}/{limit}
                       </span>
                     </div>
                     <MesoAmount
@@ -253,7 +263,7 @@ export function IncomeEditDialog({
                   ) : nearLimit ? (
                     <WarningNote>
                       주간 결정석 판매 한도({limit}개)까지{" "}
-                      {limit - income.weeklyClearCount}개 남았습니다. 13번째 주간
+                      {limit - slotCount}개 남았습니다. 13번째 주간
                       보스는 입장 자체가 불가능합니다.
                     </WarningNote>
                   ) : null}

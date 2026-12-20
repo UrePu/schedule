@@ -554,6 +554,7 @@ export type Database = {
       boss_difficulties: {
         Row: {
           boss_id: string
+          challengers_world_only: boolean
           counts_toward_weekly_limit: boolean
           created_at: string
           cycle: Database["public"]["Enums"]["boss_cycle"]
@@ -570,6 +571,7 @@ export type Database = {
         }
         Insert: {
           boss_id: string
+          challengers_world_only?: boolean
           counts_toward_weekly_limit?: boolean
           created_at?: string
           cycle: Database["public"]["Enums"]["boss_cycle"]
@@ -586,6 +588,7 @@ export type Database = {
         }
         Update: {
           boss_id?: string
+          challengers_world_only?: boolean
           counts_toward_weekly_limit?: boolean
           created_at?: string
           cycle?: Database["public"]["Enums"]["boss_cycle"]

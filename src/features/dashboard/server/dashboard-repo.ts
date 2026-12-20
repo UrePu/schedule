@@ -50,6 +50,7 @@ import type { MesoOrUnknown, PartyId, RunId, WeekKey } from "@/types/domain";
 import {
   buildWeeklyBossCapacity,
   type WeeklyBossClearRow,
+  weeklyLimitClearCount,
 } from "../lib/weekly-boss-capacity";
 
 interface QueryResult<T> {
@@ -88,7 +89,13 @@ export interface WeeklyIncomeSummary {
   readonly crystalIncomeMeso: MesoOrUnknown;
   /** 이번 주 클리어 수. **주간+월간만** — 일간은 범위 밖이다(2026-08-18). */
   readonly clearCount: number;
-  /** 그중 주간 보스 클리어 수. 12 상한과 비교하는 값이다. */
+  /**
+   * 그중 주간 보스 클리어 수 — **수익 라벨용("주간 N건")이고 시즌 클리어를 포함한다**
+   * (뷰가 수익 그룹에서 season → weekly 로 접는다, 발주 *"시즌 수익은 주간에 합쳐"*).
+   * ⚠️ **12칸 분자로 쓰지 말 것** — 12 + 시즌 보스가 `13/12` 가 된다. 카드 · `!결정석` 의
+   *    12칸 분자는 이 값에서 같은 모집단의 시즌 건수만 뺀
+   *    `CrystalIncomeSummary.weeklyLimitClearCount` 이다(추적 캐릭터로 좁히지 않는다).
+   */
   readonly weeklyClearCount: number;
   /** **가격 미확인 건수.** 0 으로 더하지 않고 따로 센다 (§1.3 D4). */
   readonly unknownPriceCount: number;
@@ -273,7 +280,7 @@ export async function fetchCrystalIncomeSummary(
   userId: string,
   weekKey: WeekKey,
 ): Promise<CrystalIncomeSummary | null> {
-  const [income, checklist, weeklyBossRows, potential, month] = await Promise.all([
+  const [income, checklist, weeklyBoss, potential, month] = await Promise.all([
     fetchWeeklyIncome(userId, weekKey),
     fetchWeeklyChecklist(userId),
     fetchWeeklyBossClearsByCharacter(userId, weekKey),
@@ -290,7 +297,8 @@ export async function fetchCrystalIncomeSummary(
          (`income-repo` 가 같은 이유로 같은 판정을 한다).
     */
     weekKey === getWeekKey(new Date()) ? potential : null,
-    buildWeeklyBossCapacity(checklist, weeklyBossRows),
+    buildWeeklyBossCapacity(checklist, weeklyBoss.rows),
+    weeklyBoss.seasonClearTotal,
       /*
         ★ **월간은 달 단위다** (2026-08-20 발주자). 주차 버킷으로 세면 목요일 리셋을 넘긴
           순간 이번 달에 잡은 검은 마법사가 0 이 된다 — 인게임 월간 초기화는 달력 1일이다.
@@ -389,7 +397,7 @@ export async function fetchMyParties(
  *   런타임까지 살아남는다.
  */
 const WEEKLY_BOSS_BY_CHARACTER_COLUMNS =
-  "character_id,weekly_clear_count,weekly_sell_limit";
+  "character_id,weekly_clear_count,season_clear_count,weekly_sell_limit";
 
 /**
  * 캐릭터별 이번 주 주간 보스 클리어 수. ← `v_weekly_crystal_income_by_character`
@@ -402,11 +410,18 @@ const WEEKLY_BOSS_BY_CHARACTER_COLUMNS =
  * ★ 상한(`weekly_sell_limit`)도 같은 행에서 온다 — 12를 코드에 박지 않기 위해서다.
  * ★ 행이 없는 캐릭터는 **정상**이다(이번 주 클리어 0). 0 행으로 지어내지 않고,
  *   추적 명단에 있으면 칸 계산 쪽에서 `클리어 0` 으로 채워진다.
+ * ★ `seasonClearTotal` — **모든 행**(미추적 · 캐릭터 미지정 포함)의 시즌 클리어 합(2026-12-18).
+ *   사용자·주 단위 `v_weekly_crystal_income.season_clear_count` 와 같은 값이다(둘 다 같은
+ *   `by_character_cycle` 의 합). `v_weekly_income` 래퍼에는 이 열이 없어 왕복을 늘리지 않으려고
+ *   이미 읽는 이 행들에서 낸다. 카드 · `!결정석` 의 12칸 분자가 쓴다(`buildCrystalIncomeSummary`).
  */
 async function fetchWeeklyBossClearsByCharacter(
   userId: string,
   weekKey: WeekKey,
-): Promise<readonly WeeklyBossClearRow[]> {
+): Promise<{
+  readonly rows: readonly WeeklyBossClearRow[];
+  readonly seasonClearTotal: number;
+}> {
   const db = getAdminDb();
   const rows = unwrap(
     await db
@@ -418,16 +433,27 @@ async function fetchWeeklyBossClearsByCharacter(
   );
 
   const result: WeeklyBossClearRow[] = [];
+  let seasonClearTotal = 0;
   for (const row of rows) {
+    // 사용자·주 단위 시즌 합은 **거르기 전에** 더한다 — 라벨 건수와 같은 모집단이어야 한다.
+    seasonClearTotal += toCount(row.season_clear_count);
     // 캐릭터가 지정되지 않은 클리어는 어느 캐릭터의 12칸도 먹지 않는다 — 버린다.
     if (row.character_id === null) continue;
     result.push({
       characterId: row.character_id,
-      weeklyClearCount: toCount(row.weekly_clear_count),
+      /*
+        ★ 12칸 분자는 **시즌을 뺀다**(2026-12-18). 뷰의 `weekly_clear_count` 는 수익 라벨용으로
+          시즌을 접어 넣은 값이라 그대로 쓰면 12 + 힐데가 `13/12` 가 된다. 전제는
+          `weeklyLimitClearCount` 머리말("12칸 면제는 시즌뿐")에 있다.
+      */
+      weeklyLimitClearCount: weeklyLimitClearCount(
+        toCount(row.weekly_clear_count),
+        toCount(row.season_clear_count),
+      ),
       weeklySellLimit: row.weekly_sell_limit,
     });
   }
-  return result;
+  return { rows: result, seasonClearTotal };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

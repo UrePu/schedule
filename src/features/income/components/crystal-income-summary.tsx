@@ -278,7 +278,19 @@ export function CrystalIncomeSummaryPanel({
       <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <CycleStat
           label="주간 보스"
-          clearCount={summary.weekly.clearCount}
+          /*
+            ★ 분모(`추적 × 12`)가 있으면 분자는 **12칸 카운트**(`summary.weeklyLimitClearCount`
+              — `weekly.clearCount` 와 같은 전 캐릭터 모집단에서 시즌만 뺀 값)다. 수익 라벨의
+              `weekly.clearCount` 는 시즌을 접어 넣은 값이라 짝지으면 12 + 힐데가 `13/12` 처럼
+              넘친다(2026-12-18). 분모가 없으면 라벨이라 시즌 포함 건수를 그대로 쓴다.
+              봇 `!결정석` 과 **같은 기준**이다 — 추적 캐릭터로 좁히지 않는다(`slots.clearedTotal`
+              머리말의 ⚠️).
+          */
+          clearCount={
+            slots.limitTotal === null
+              ? summary.weekly.clearCount
+              : summary.weeklyLimitClearCount
+          }
           denominator={slots.limitTotal}
           incomeMeso={summary.weekly.incomeMeso}
           potential={potential?.weekly ?? null}

@@ -48,6 +48,7 @@ import {
 } from "@/components/ui";
 import { fetchParties } from "@/features/schedule/data";
 import { getTrackedBossCatalog } from "@/lib/boss-master";
+import { isChallengersWorld } from "@/lib/domain/world";
 import { cachePatch, useOptimisticMutation } from "@/lib/query/optimistic";
 import {
   dbQueryOptions,
@@ -1302,12 +1303,21 @@ export function BossPlanWorkspace({
    *   없이도 아무 문제 없으니 과하게 최적화하지 말 것.
    *   (같은 결함이 `party-boss-picker.tsx` · `run-composer.tsx` 에도 있었고 함께 고쳤다.)
    */
+  /*
+    ★ **챌린저스 전용 보스는 챌린저스 계열 캐릭터에게만** 후보로 보인다(2026-12-18).
+      힐데(정렬 930~950)가 일반 월드 캐릭터의 후보 맨 위에 떠, 그 캐릭터가 끝내 갈 수 없는
+      보스를 가장 먼저 권하고 있었다. 판정은 `isChallengersWorld` 하나(문자열을 복제하지 않는다).
+      ⚠️ 이미 계획에 있는 행은 이 목록이 아니라 위 계획 목록이 그린다 — **숨기지 않는다.**
+         기록이 사라지면 안 된다. 여기서 거르는 것은 "새로 추가할 후보" 뿐이다.
+  */
+  const onChallengers = isChallengersWorld(selectedCharacter?.worldName);
   const candidates = useMemo(
     () =>
       bossCatalog
+        .filter((boss) => !boss.challengersWorldOnly || onChallengers)
         .filter((boss) => matchesBoss(boss, normalizedQuery))
         .filter((boss) => !plannedIds.has(boss.bossDifficultyId)),
-    [bossCatalog, normalizedQuery, plannedIds],
+    [bossCatalog, normalizedQuery, plannedIds, onChallengers],
   );
 
   /*
@@ -1504,6 +1514,7 @@ export function BossPlanWorkspace({
     if (active) {
       const reason = weeklySlotBlockReason({
         cycle: target.cycle,
+        countsTowardWeeklyLimit: target.countsTowardWeeklyLimit,
         bossDisplayName: target.bossDisplayName,
         isAlreadyActive: target.isActive,
         // 칸은 보스 단위다(R4) — 같은 보스의 다른 난이도가 켜져 있으면 칸을 더 먹지 않는다.
@@ -1533,6 +1544,7 @@ export function BossPlanWorkspace({
     if (selectedCharacter === null) return;
     const reason = weeklySlotBlockReason({
       cycle: boss.cycle,
+      countsTowardWeeklyLimit: boss.countsTowardWeeklyLimit,
       bossDisplayName: boss.koreanName,
       isAlreadyActive: false,
       // 칸은 보스 단위다(R4).

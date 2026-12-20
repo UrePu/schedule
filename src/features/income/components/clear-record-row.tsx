@@ -10,6 +10,10 @@ import {
   NumericText,
   formatKstShort,
 } from "@/components/domain";
+import {
+  isNoCrystalPrice,
+  NO_CRYSTAL_LABEL,
+} from "@/features/schedule/lib/crystal";
 import { cn } from "@/lib/utils";
 import type { BossCycle } from "@/types/domain";
 
@@ -195,11 +199,15 @@ export function ClearRecordRow({ clear }: ClearRecordRowProps) {
           `min-w-20 justify-end` 로 오른쪽에 세워, 앞의 배지 폭이 줄마다 달라도
           금액 자릿수는 세로로 줄이 선다(`Claude/FONT-NOTES.md` §9 — 등폭의 목적).
         */}
+        {/* 판정은 몫이 아니라 **스냅샷된 솔로 기준가가 정확히 0** 인가(`isNoCrystalPrice`). */}
         <MesoAmount
           value={clear.shareMeso}
           compact
           suffix={false}
           tone="accent"
+          zeroLabel={
+            isNoCrystalPrice(clear.basePriceMeso) ? NO_CRYSTAL_LABEL : undefined
+          }
           className="min-w-20 justify-end text-body-sm font-semibold"
         />
         {/*

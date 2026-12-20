@@ -44,9 +44,15 @@ import "server-only";
 
 import { ApiError } from "@/features/auth/server/http";
 import { planViewUsesSameBossRule } from "@/features/boss-plans/server/boss-plan-repo";
+import { weeklyLimitClearCount } from "@/features/dashboard/lib/weekly-boss-capacity";
 import { fetchWeeklyIncome } from "@/features/dashboard/server/dashboard-repo";
 import { fetchMyRunCharacters } from "@/features/schedule/server/schedule-repo";
-import { getBossCycle, getBossEntryMap, isRetiredBoss } from "@/lib/boss-master";
+import {
+  getBossCycle,
+  getBossEntry,
+  getBossEntryMap,
+  isRetiredBoss,
+} from "@/lib/boss-master";
 import { isTrackedBossCycle } from "@/lib/domain/boss-scope";
 import { sameBossClearSiblings } from "@/lib/domain/same-boss-clear";
 import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
@@ -443,7 +449,7 @@ const CLEAR_COLUMNS =
 
 /** 위와 같은 이유로 한 줄이다. */
 const BY_CHARACTER_COLUMNS =
-  "character_id,income_meso,clear_count,weekly_clear_count,daily_clear_count,monthly_clear_count,unknown_price_count,weekly_over_limit_count,weekly_sell_limit";
+  "character_id,income_meso,clear_count,weekly_clear_count,daily_clear_count,monthly_clear_count,unknown_price_count,weekly_over_limit_count,weekly_sell_limit,season_clear_count";
 // ⚠️ `daily_clear_count` 는 **화면에 올리지 않고 뺄셈 검산에만** 남겨 둔다. 뷰가 세는
 //    일간 건수와 우리가 원장에서 센 일간 건수가 어긋나면 뺄셈 전제가 깨진 것이므로,
 //    조용히 틀린 숫자를 그리는 대신 로그로 드러낸다.
@@ -499,7 +505,14 @@ function toClearRecord(
     //   2026-06-18 패치처럼 주간↔일간이 바뀌면 12 카운터 대상이 달라지므로,
     //   과거 기록은 당시 주기로 남아야 한다(§1).
     cycle: row.cycle,
-    countsTowardWeeklyLimit: row.cycle === "weekly",
+    /*
+      ★ 12칸 판정은 **주기 AND 플래그**(§1) — 진행 뷰 · 서버 가드 · 클라 예고 · 낙관적 집계와
+        같은 두 조건이다. 주기는 클리어 스냅샷, 플래그는 마스터(`getBossEntry`)에서 읽는다.
+        모르는 보스는 열 기본값(true)으로 친다.
+    */
+    countsTowardWeeklyLimit:
+      row.cycle === "weekly" &&
+      (getBossEntry(row.boss_difficulty_id)?.countsTowardWeeklyLimit ?? true),
     partySize: row.party_size,
     maxParty,
     overMaxParty: maxParty !== null && row.party_size > maxParty,
@@ -891,6 +904,8 @@ async function loadRunDropParticipants(
 interface WeeklySlotRowLike {
   readonly character_id: string | null;
   readonly weekly_clear_count: string | number | null;
+  /** 시즌 클리어 수. `weekly_clear_count` 에 접혀 들어가 있어 12칸 분자에서 뺀다. */
+  readonly season_clear_count: string | number | null;
   readonly weekly_sell_limit: string | number | null;
 }
 
@@ -909,8 +924,10 @@ interface WeeklySlotRowLike {
  * ⚠️ **12 를 코드에 박지 않는다.** 상한의 단일 출처는 `weekly_crystal_sell_limit()` 이고
  *    뷰가 `weekly_sell_limit` 컬럼으로 실어 준다. 없으면 `null`(모름)이다.
  *
- * 분자는 **추적 캐릭터의 클리어만** 센다. 추적하지 않는 캐릭터는 12칸을 분모에 주지
- * 않으므로 분자에서도 빼는 것이 맞다.
+ * `clearedTotal` 은 **추적 캐릭터의 클리어만** 센다(시즌 제외).
+ * ⚠️ 카드 · `!결정석` 의 `N / limitTotal` 분자는 이 값이 아니라
+ *    `CrystalIncomeSummary.weeklyLimitClearCount`(전 캐릭터 − 시즌)다 — 분자를 추적
+ *    캐릭터로 좁히면 바로 옆 금액·`주간 N건` 과 모집단이 갈라진다(2026-12-18 되돌림).
  */
 function buildWeeklyBossSlots(
   trackedCharacters: readonly IncomeCharacterOption[],
@@ -927,7 +944,14 @@ function buildWeeklyBossSlots(
     // 첫 번째로 **양수**를 주는 행을 쓴다. 0 은 "상한 없음"이 아니라 "값이 아직 없다"이다.
     if (perCharacterLimit === null && limit > 0) perCharacterLimit = limit;
     if (row.character_id !== null && trackedIds.has(row.character_id)) {
-      clearedTotal += toCount(row.weekly_clear_count);
+      /*
+        ★ 12칸 분자 — **시즌을 뺀다**(2026-12-18). 뷰의 `weekly_clear_count` 는 수익 라벨용으로
+          시즌을 접어 넣은 값이다. 전제("12칸 면제는 시즌뿐")는 `weeklyLimitClearCount` 머리말.
+      */
+      clearedTotal += weeklyLimitClearCount(
+        toCount(row.weekly_clear_count),
+        toCount(row.season_clear_count),
+      );
     }
   }
 
@@ -955,6 +979,7 @@ function toTotals(
     totalIncomeMeso: summary.totalIncomeMeso,
     clearCount: summary.clearCount,
     weeklyClearCount: summary.weeklyClearCount,
+    monthlyClearCount: summary.monthlyClearCount,
     unknownPriceCount: summary.unknownPriceCount,
     weeklyOverLimitCount: summary.weeklyOverLimitCount,
     dropCount: summary.dropCount,
@@ -1196,7 +1221,13 @@ export async function fetchWeeklyIncomeDetail(
         incomeMeso: subtractDailyMeso(toSafeMeso(row.income_meso), excluded),
         clearCount,
         // 주간·월간 카운트는 손대지 않는다 — 일간이 들어간 적 없는 숫자다.
+        // (나) 수익 라벨용 — 시즌 포함.
         weeklyClearCount: toCount(row.weekly_clear_count),
+        // (가) 12칸 판정용 — 시즌 제외. `N/12` · 남은 칸 · 13번째 경고가 이 값을 쓴다.
+        weeklyLimitClearCount: weeklyLimitClearCount(
+          toCount(row.weekly_clear_count),
+          toCount(row.season_clear_count),
+        ),
         monthlyClearCount: toCount(row.monthly_clear_count),
         unknownPriceCount: Math.max(
           toCount(row.unknown_price_count) - excluded.unknownPriceCount,
@@ -1238,6 +1269,15 @@ export async function fetchWeeklyIncomeDetail(
       summary,
       weekKey === getWeekKey(new Date()) ? potential : null,
       buildWeeklyBossSlots(characterOptions, byCharacterRows),
+      /*
+        ★ 12칸 분자용 시즌 건수 — **모든 행**(미추적 · 캐릭터 미지정 포함)의 합이라 사용자·주
+          단위 `v_weekly_crystal_income.season_clear_count` 와 같다. 라벨 건수(`weekly.clearCount`)
+          와 같은 모집단이어야 한다(`CrystalIncomeSummary.weeklyLimitClearCount`, 2026-12-18).
+      */
+      byCharacterRows.reduce(
+        (sum, row) => sum + toCount(row.season_clear_count),
+        0,
+      ),
       /*
         ★ **월간은 달 단위다** (2026-08-20 발주자). 주차 버킷으로 세면 목요일 리셋을 넘긴
           순간 이번 달에 잡은 검은 마법사가 0 이 된다 — 인게임 월간 초기화는 달력 1일이다.
@@ -1471,6 +1511,10 @@ export async function fetchIncomeLedger(
     const weekKey = row.week_key;
     if (weekKey === null) continue;
 
+    /*
+      (나) 수익 라벨 — "주간 N건" 은 옆의 주간 금액과 같은 모집단이라 **시즌을 포함한다**
+      (뷰가 season → weekly 로 접는다). 원장에는 12칸 분모가 없으므로 시즌을 뺄 자리가 없다.
+    */
     const weekly = toCycleTally(
       row.weekly_clear_count,
       row.weekly_crystal_income_meso,
