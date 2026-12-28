@@ -78,10 +78,10 @@ const CARD_WIDTH = CANVAS_WIDTH - CANVAS_PADDING * 2;
 const CARD_HEIGHT = CANVAS_HEIGHT - CANVAS_PADDING * 2;
 const CARD_BORDER = 1;
 const CARD_PADDING_X = 36;
-const CARD_PADDING_TOP = 6;
-const CARD_PADDING_BOTTOM = 8;
+const CARD_PADDING_TOP = 14;
+const CARD_PADDING_BOTTOM = 4;
 
-/** 카드 안쪽 글자 영역 — 1102 × 590. */
+/** 카드 안쪽 글자 영역 — 1102 × 586. */
 const CONTENT_WIDTH = CARD_WIDTH - CARD_BORDER * 2 - CARD_PADDING_X * 2;
 const INNER_HEIGHT =
   CARD_HEIGHT - CARD_BORDER * 2 - CARD_PADDING_TOP - CARD_PADDING_BOTTOM;
@@ -93,11 +93,11 @@ const HEAD_FONT_MIN = 34;
 
 /** 구분선 2px + 위아래 여백. */
 const DIVIDER_HEIGHT = 2;
-const DIVIDER_MARGIN_TOP = 6;
-const DIVIDER_MARGIN_BOTTOM = 8;
+const DIVIDER_MARGIN_TOP = 4;
+const DIVIDER_MARGIN_BOTTOM = 6;
 
 /**
- * 본문 세로 = 590 − 머리 64 − 구분선 16 = **510px**.
+ * 본문 세로 = 586 − 머리 64 − 구분선 12 = **510px**.
  *
  * ─ 예산식 ──────────────────────────────────────────────────────────────────
  *   묶음(캐릭터 1명) = 테두리 2 + 안쪽 여백 6 + 헤더 42 + 캐릭터 줄 60 = **110**
@@ -105,6 +105,13 @@ const DIVIDER_MARGIN_BOTTOM = 8;
  *   → 묶음 넷 + `외 N개` = 4×110 + 3×8 + 40 = **504** ≤ 510 (여유 6)
  *   → 바닥 출처 줄(34px)이 있었다면 본문은 476 이라 셋에서 멈췄다(위 머리말 *"없앤 것"*).
  *   경고 띠가 있으면 44 + 8 = 52 를 먼저 떼어 458 → 묶음 셋 + `외 N개`(386).
+ * ★ 위 여백 6 → 14(발주 2026-12-28 *"맨위에 패딩 조금만 넣자"*) — 카톡 미리보기가 그림 위를
+ *   조금 잘라 먹어 머리 줄이 위 가장자리에 붙어 보였다. 늘린 8px 은 구분선 위아래(6 → 4,
+ *   8 → 6)에서 4px, 카드 아래 여백(8 → 4)에서 4px 을 가져왔다.
+ * ⚠️ **본문 510 은 건드리지 않는다.** 504 로 줄여 보니 앞 묶음들이 506 · 508 을 쓰는 경계
+ *    구성에서 묶음이 하나 줄고, 전부 들어가는 구성의 배율이 한 칸씩 내려갔다(2026-12-28
+ *    교차검증 실측 — 21,840 개 뷰 중 4,255 개가 바뀌었다). 위 여백이 더 필요하면 본문이 아닌
+ *    곳에서 가져올 것.
  */
 const BODY_HEIGHT =
   INNER_HEIGHT - HEAD_HEIGHT - DIVIDER_MARGIN_TOP - DIVIDER_HEIGHT - DIVIDER_MARGIN_BOTTOM;
@@ -289,8 +296,17 @@ function planScheduleCard(view: ScheduleCardView): CardPlan {
         0,
       );
 
+  /*
+    ★ 캐릭터를 접는 묶음(`CHARS_PER_GROUP_MAX` 초과)이 있으면 묶음이 전부 들어가도 `캐릭터 외 N명`
+      줄이 선다 — 그 줄 자리까지 세야 "전부 들어간다"가 참이다. 본문 510 에서는 그런 구성이 그
+      줄을 더해도 최대 508 이라 지금 그림은 바뀌지 않는다(2026-12-28 교차검증 전수 열거). 본문이
+      줄어드는 날 아랫줄이 잘리지 않게 하는 장치다.
+  */
+  const foldsCharacters = view.groups.some(
+    (group) => group.characters.length > CHARS_PER_GROUP_MAX,
+  );
   let count = view.groups.length;
-  if (heightOf(count) > available) {
+  if (heightOf(count) + (foldsCharacters ? moreBlock : 0) > available) {
     count = 0;
     while (
       count < view.groups.length &&
