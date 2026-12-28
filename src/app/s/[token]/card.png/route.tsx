@@ -1,9 +1,17 @@
 import { ImageResponse } from "next/og";
 
 import {
+  fetchCrystalSummary,
+  fetchMyRuns,
   fetchRemainingBosses,
+  type MyRun,
   type RemainingSummary,
 } from "@/features/bot/server/bot-repo";
+import { clapCardResponse } from "@/features/share/server/clap-card-image";
+import {
+  homeworkClapView,
+  scheduleClapView,
+} from "@/features/share/server/clap-card-view";
 import {
   buildHomeworkCardViewFromRemaining,
   homeworkCardSubsetText,
@@ -17,7 +25,19 @@ import {
   OG_FONT_FAMILY,
   publicOriginFrom,
 } from "@/features/share/server/og-assets";
-import { verifyShareToken } from "@/features/share/server/share-token";
+import { OG_PALETTE } from "@/features/share/server/og-palette";
+import {
+  ScheduleCardImage,
+  scheduleCardIconIds,
+} from "@/features/share/server/schedule-card-image";
+import {
+  buildScheduleCardView,
+  scheduleCardSubsetText,
+} from "@/features/share/server/schedule-card-view";
+import {
+  verifyShareToken,
+  type ScheduleShareClaim,
+} from "@/features/share/server/share-token";
 import { getAdminDb } from "@/lib/supabase/admin-db";
 
 /**
@@ -28,6 +48,19 @@ import { getAdminDb } from "@/lib/supabase/admin-db";
  * 발주 지시(2026-10-07): *"!숙제 부분이 생각보다 보기 힘든거같아서 저렇게 사진으로보내면
  * 개편하잖아"*. 봇은 주소만 던지고(즉답), 그림은 **그 주소를 열 때** 만든다 —
  * 명령 응답 예산이 3초라 답장 시점에 PNG 를 구울 여유가 없다.
+ *
+ * ★ **그림이 둘이다**(2026-12-28, 발주 지시 *"!일정도 !숙제 처럼 카드형식으로 공유하게
+ *   바꿔줘"*). 토큰의 scope 바이트가 숙제(`!숙제`)와 일정(`!일정`)을 가른다(`share-token.ts`
+ *   머리말 표). 이 파일의 긴 머리말과 상수는 **숙제 그림**의 것이고, 일정 그림은
+ *   `features/share/server/schedule-card-image.tsx` 가 그린다(아래 `scheduleCardResponse`).
+ * ★ **셋째 그림 — 박수 카드**(2026-12-28, 발주 지시 *"!숙제 그냥 다 끝냈다고 하지말고 박수 사진
+ *   보내주는거 어떰 ㅋㅋ"*). 어느 토큰이든 **이 라우트가 여는 순간** 남은 것이 0 이면(숙제: 남은
+ *   보스 0 · 일정: `allCleared`) 목록 대신 박수를 그린다(`clap-card-image.tsx`). 새 토큰 범위는
+ *   없다 — 그림은 언제나 크롤러가 긁은 시각의 사실이다. 숙제 그림이 0 건일 때 그리던
+ *   `남은 보스 없음` 머리 한 줄은 그래서 사라졌다(`emptyLabel` 삭제).
+ *   ⚠️ 일정 그림도 **넥슨 출처 표기를 싣지 않는다** — 발주자 결정 *"출처는 필요없어 어차피
+ *      내 웹에서 보는건데"*(2026-12-28). 숙제 그림의 *"없앤 것 1"* 과 같은 예외이고, 근거도
+ *      같다(착지 화면 `../page.tsx` 에 표기가 남아 있다). 경위는 그 파일 머리말에 있다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * 왜 `opengraph-image.tsx` 가 아니라 직접 만든 라우트인가
@@ -62,21 +95,20 @@ export const dynamic = "force-dynamic";
 const WIDTH = 1200;
 const HEIGHT = 630;
 
+/**
+ * 두 그림(숙제 · 일정)이 함께 쓰는 캐시 지시. 근거는 숙제 `GET` 의 헤더 주석(5분 ·
+ * `stale-while-revalidate` 제거)이고, 일정 그림에도 그대로 성립한다 — 주소마다 `?t=HHmmss` 가
+ * 붙고, 같은 주소를 여는 것은 "한 번의 공유"이며, 일정은 보스를 잡을 때마다(클리어로) 바뀐다.
+ */
+const CARD_CACHE_CONTROL = "public, max-age=0, s-maxage=300";
+
 /* ── §4 토큰 값(라이트 팔레트, `app/globals.css`) ─────────────────────────────
    satori 는 CSS 변수를 풀지 못하므로 값을 그대로 적는다. 하드코딩이 아니라 **토큰 값의
    전사**이고, 다른 값을 새로 만들지 않는 것이 규약이다. 토큰이 바뀌면 여기도 바꾼다.
-   라이트만 쓰는 이유: 카톡 미리보기에는 사용자의 테마가 전달되지 않는다. */
-const C = {
-  background: "#fafafa",
-  surface: "#ffffff",
-  border: "#e4e4e7",
-  ink: "#18181b",
-  inkLabel: "#3f3f46",
-  inkMuted: "#62616a",
-  primary: "#4f46e5",
-  primarySubtle: "#eef2ff",
-  tertiary: "#cf6016",
-} as const;
+   라이트만 쓰는 이유: 카톡 미리보기에는 사용자의 테마가 전달되지 않는다.
+   ★ 2026-12-28 에 값을 `og-palette.ts` 로 옮겼다 — `!일정` 그림(`schedule-card-image.tsx`)이
+     같은 팔레트를 쓰게 되어, 두 그림이 각자 한 벌씩 들지 않게 한 곳에 모았다. */
+const C = OG_PALETTE;
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
@@ -248,8 +280,8 @@ const HEAD_HEIGHT = 84;
  *      **줄바꿈이 아니라 잘림**으로 드러나야 줄 높이가 깨지지 않는다.
  *
  * ─ 0 건 ──────────────────────────────────────────────────────────────────────
- *   남은 것이 없으면 이 줄 대신 `emptyLabel` 을 그리므로 시간 조각도 없다 — 평문
- *   `remainingSummaryText` 의 *"0 건이면 시간 조각을 뺀다"* 와 같은 규칙이다.
+ *   남은 것이 없으면 이 그림 자체를 그리지 않는다 — `GET` 이 박수 카드로 간다(2026-12-28).
+ *   그 전에는 이 줄 대신 `emptyLabel`(`남은 보스 없음`)을 그렸다.
  */
 
 /**
@@ -521,52 +553,36 @@ function HomeworkCardImage({
           ⚠️ 폭은 `CONTENT_WIDTH` 에 가둔다. 넘칠 일이 사실상 없다는 계산은 `HEAD_FONT_SIZE`
             머리말에 있지만, 가두지 않으면 넘치는 날 **카드 밖으로 흘러** 잘린 글자가 된다.
         */}
-        {view.emptyLabel === null ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              width: CONTENT_WIDTH,
-              height: HEAD_HEIGHT,
-              overflow: "hidden",
-              whiteSpace: "nowrap",
-              fontSize: headFontSize,
-              fontWeight: 700,
-              lineHeight: 1,
-            }}
-          >
-            <div style={{ display: "flex", color: C.primary }}>
-              {view.headCountLabel}
-            </div>
-            <HeadSeparator fontSize={headFontSize} />
-            <div style={{ display: "flex", color: C.ink }}>
-              {view.headMesoLabel}
-            </div>
-            {/*
-              남은 시간(2026-10-21). 금액과 같은 크기 · 같은 굵기 — 작게 두면 축소본에서
-              읽히지 않는다(`HEAD_HEIGHT` 바로 아래 머리말). 색만 ink-label 로 한 단 내려
-              금액과 갈라지게 한다(읽히는 글자라 ink-muted 보다 밝게 두지 않는다).
-            */}
-            <HeadSeparator fontSize={headFontSize} />
-            <div style={{ display: "flex", color: C.inkLabel }}>
-              {view.headDurationLabel}
-            </div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            width: CONTENT_WIDTH,
+            height: HEAD_HEIGHT,
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            fontSize: headFontSize,
+            fontWeight: 700,
+            lineHeight: 1,
+          }}
+        >
+          <div style={{ display: "flex", color: C.primary }}>
+            {view.headCountLabel}
           </div>
-        ) : (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              height: HEAD_HEIGHT,
-              fontSize: HEAD_FONT_SIZE,
-              fontWeight: 700,
-              color: C.primary,
-              lineHeight: 1,
-            }}
-          >
-            {view.emptyLabel}
+          <HeadSeparator fontSize={headFontSize} />
+          <div style={{ display: "flex", color: C.ink }}>
+            {view.headMesoLabel}
           </div>
-        )}
+          {/*
+            남은 시간(2026-10-21). 금액과 같은 크기 · 같은 굵기 — 작게 두면 축소본에서
+            읽히지 않는다(`HEAD_HEIGHT` 바로 아래 머리말). 색만 ink-label 로 한 단 내려
+            금액과 갈라지게 한다(읽히는 글자라 ink-muted 보다 밝게 두지 않는다).
+          */}
+          <HeadSeparator fontSize={headFontSize} />
+          <div style={{ display: "flex", color: C.inkLabel }}>
+            {view.headDurationLabel}
+          </div>
+        </div>
 
         <div
           style={{
@@ -755,6 +771,16 @@ export async function GET(
   if (claim === null) return new Response(null, { status: 404 });
 
   /*
+    ★ **일정 링크는 다른 그림이다**(2026-12-28, 발주 지시 *"!일정도 !숙제 처럼 카드형식으로
+      공유하게 바꿔줘"*). 토큰의 scope 바이트가 둘을 가르고(`share-token.ts` 머리말 표),
+      `claim` 이 `kind` 로 갈리는 합 타입이라 아래 숙제 경로는 숙제 링크만 받는다 —
+      일정 링크가 숙제 그림으로 그려지는 일은 컴파일이 막는다.
+  */
+  if (claim.kind === "schedule") {
+    return scheduleCardResponse(request, claim, now);
+  }
+
+  /*
     ★ **`buildHomeworkCard` 가 아니라 `fetchRemainingBosses` 를 직접 부른다**(2026-10-08).
       전자는 평문용이라 금액 문턱과 상위 15건으로 **자른 뒤** 캐릭터로 묶고, 그 결과
       머리(전체)와 줄(잘린 것)이 **다른 모집단**에서 나왔다 — 2026-10-08 결함의 본질이다.
@@ -775,8 +801,34 @@ export async function GET(
     return new Response(null, { status: 500 });
   }
 
-  const view = buildHomeworkCardViewFromRemaining(remaining, claim.scope, now);
   const origin = publicOriginFrom(request.headers, request.url);
+
+  /*
+    ★ **남은 보스가 0 이면 박수 카드다**(2026-12-28). 봇은 `!숙제`(주간)와 `!검마`(월간)가 0 일 때
+      이 주소를 보낸다(`commands.ts` `handleRemaining`). 판정은 **지금** 한다 — 봇이 0 이라고 본
+      뒤에 계획이 붙었으면 아래 목록 그림이 나간다.
+    ★ 요약 줄의 숫자는 `!결정석` 과 같은 조립기(`fetchCrystalSummary` — 세션 없이 관리자 DB 로
+      읽는다)에서 온다. 실패하면 요약 없이 박수만 그린다 — 수익 조회가 죽었다고 "끝났다"는 사실을
+      못 그릴 이유는 없고, 숫자를 지어내지도 않는다.
+  */
+  if (remaining.items.length === 0) {
+    const summary = await fetchCrystalSummary(claim.userId, now).catch(
+      (error: unknown) => {
+        console.error(
+          "[s/card.png#GET] 박수 카드 수익 조회 실패:",
+          error instanceof Error ? `${error.name}: ${error.message}` : error,
+        );
+        return null;
+      },
+    );
+    return clapCardResponse(
+      homeworkClapView(claim.scope, summary),
+      origin,
+      CARD_CACHE_CONTROL,
+    );
+  }
+
+  const view = buildHomeworkCardViewFromRemaining(remaining, claim.scope, now);
 
   /*
     폰트와 아이콘은 서로를 기다릴 이유가 없다. 둘 다 실패해도 그림은 나온다
@@ -823,8 +875,70 @@ export async function GET(
         - **`stale-while-revalidate` 제거**: 그 지시는 *"낡은 것을 먼저 주고 뒤에서
           갱신하라"*는 뜻이고, 그게 바로 이번에 고친 증상이다. 창이 지났으면 낡은
           그림을 주는 대신 새로 굽는다. 숫자는 보스 한 번 잡을 때마다 바뀐다.
+        ★ 값은 `CARD_CACHE_CONTROL` 한 곳이다 — 일정 그림도 같은 근거로 같은 값을 쓴다.
       */
-      "cache-control": "public, max-age=0, s-maxage=300",
+      "cache-control": CARD_CACHE_CONTROL,
     },
+  });
+}
+
+/**
+ * ═════════════════════════════════════════════════════════════════════════════
+ * 일정 링크의 그림 — `!일정` (2026-12-28)
+ * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * 숙제 경로와 **같은 뼈대**다: 토큰이 정한 범위로 한 번 조회 → 표시 모형 → 폰트·아이콘 →
+ * `ImageResponse`. 그리는 것은 `schedule-card-image.tsx`, 문자열은 `schedule-card-view.ts` 가
+ * 갖는다(서브셋을 한 곳에서 모으려면 그리는 쪽이 문자열을 만들면 안 된다 — 숙제와 같은 규약).
+ *
+ * - 범위는 **토큰에서 복원한 절대 값**(`claim.range`)이다. 쿼리(`?t=`)는 보지 않는다 —
+ *   숙제와 같은 이유(머리말 ⚠️)이고, 무엇보다 크롤러가 자정 뒤에 긁어도 `오늘` 이 하루
+ *   밀리지 않는 근거가 이것이다.
+ * - 조회 실패는 **500, 본문 없음**. 빈 목록으로 접으면 그림이 *"잡힌 일정 없음"* 을 자신 있게
+ *   그린다(`fetchMyRuns` 의 `throwOnError` 머리말).
+ * - 담기는 것은 토큰 주인의 런과 **그 사람의 캐릭터**뿐이다(`user_week_runs`). 다른 파티원
+ *   이름은 조회하지도 않는다.
+ */
+async function scheduleCardResponse(
+  request: Request,
+  claim: ScheduleShareClaim,
+  now: Date,
+): Promise<Response> {
+  let runs: readonly MyRun[];
+  try {
+    runs = await fetchMyRuns(getAdminDb(), claim.userId, claim.range, {
+      throwOnError: true,
+    });
+  } catch (error) {
+    console.error(
+      "[s/card.png#GET] 일정 카드 조회 실패:",
+      error instanceof Error ? `${error.name}: ${error.message}` : error,
+    );
+    return new Response(null, { status: 500 });
+  }
+
+  const view = buildScheduleCardView(runs, claim.range, now);
+  const origin = publicOriginFrom(request.headers, request.url);
+
+  /*
+    ★ **다 돌았으면 박수 카드다**(2026-12-28). 봇의 `일정:완료` 갈래와 같은 조건(`allCleared`)이고,
+      봇은 그때 이 주소를 보낸다. 이미 깬 캐릭터로 잡힌 일정이 남았거나 잡힌 일정이 아예 없으면
+      박수가 아니라 아래 그림(경고 띠 · 빈 상태)이 나간다.
+  */
+  if (view.allCleared) {
+    return clapCardResponse(scheduleClapView(view), origin, CARD_CACHE_CONTROL);
+  }
+
+  /* 폰트와 아이콘은 서로를 기다릴 이유가 없다(숙제 경로와 같다). */
+  const [fonts, icons] = await Promise.all([
+    loadKoreanOgFonts(scheduleCardSubsetText(view)),
+    loadBossIconDataUris(origin, scheduleCardIconIds(view)),
+  ]);
+
+  return new ImageResponse(<ScheduleCardImage view={view} icons={icons} />, {
+    width: WIDTH,
+    height: HEIGHT,
+    fonts: fonts.map((font) => ({ ...font })),
+    headers: { "cache-control": CARD_CACHE_CONTROL },
   });
 }

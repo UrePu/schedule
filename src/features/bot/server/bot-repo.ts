@@ -41,8 +41,15 @@ import { sameBossClearKey } from "@/lib/domain/same-boss-clear";
 import { crystalShareMeso } from "@/features/schedule/lib/crystal";
 import type { BossCycle, BossDifficultyTier } from "@/types/domain";
 import type { AdminDb } from "@/lib/supabase/admin-db";
-import { kstDayKey, addKstDays, kstIsoWeekday } from "@/lib/time/kst-wallclock";
+import {
+  DAY_MINUTES,
+  kstDayKey,
+  addKstDays,
+  kstIsoWeekday,
+  kstMoment,
+} from "@/lib/time/kst-wallclock";
 import { getWeekKey } from "@/lib/time/week";
+import { weekEndOfKey } from "@/lib/time/week-key";
 
 import type { DayScope } from "../lib/command-parse";
 import { unwrap } from "./shared";
@@ -54,28 +61,95 @@ import { unwrap } from "./shared";
 /**
  * 조회할 **주차의 기준 시점**. `!일정 다음주` 는 7일 뒤 주차를 본다.
  *
- * 주 단위가 아닌 토막(오늘·내일·요일)은 언제나 이번 주 안이므로 오프셋이 없다.
+ * ⚠️ **상대 날짜(오늘·내일·모레)는 그 날짜가 기준이다 — `now` 가 아니다** (2026-12-28 고침).
+ *    전에는 "주 단위가 아닌 토막은 언제나 이번 주 안"이라며 `now` 를 돌려줬다. 그 전제가
+ *    **수요일에 틀린다.** 수요일 저녁의 `!일정 내일` 은 목요일 = **다음 주차**인데, 이번 주차만
+ *    조회한 뒤 목요일로 걸렀으니 결과가 언제나 비었다(목요일 런은 다음 주차 키에 있다).
+ *    제목의 리셋 라벨(`resetLabel(weekAnchor(…))`)도 같은 값을 써서 이번 주 목요일을 가리켰다.
+ *    → 그 날짜(`now + dayOffset`)를 기준으로 삼으면 주차 키와 리셋 라벨이 **함께** 맞는다.
+ * ★ 요일 토막(`!일정 토`)은 그대로 `now` 다 — "이번 주 안에서 그 요일만 거른다"가 그 명령의
+ *   뜻이다(아래 `matchesRange` 의 ⚠️). 목요일이 다음 주차로 넘어가는 문제는 요일 토막에는 없다:
+ *   이번 주의 목요일은 이번 주 첫날이다.
  */
 export function weekAnchor(scope: DayScope, now: Date): Date {
+  if (scope.kind === "day") return addKstDays(now, scope.dayOffset);
   if (scope.kind !== "week" || scope.weekOffset === 0) return now;
   return addKstDays(now, 7 * scope.weekOffset);
 }
 
+/**
+ * ═════════════════════════════════════════════════════════════════════════════
+ * `!일정` 이 보는 범위 — **절대 값**(주차 키 · 날짜 키)으로 확정한 것
+ * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * `DayScope` 는 사람이 친 말(`내일` · `다음주` · `토`)이라 **언제 해석하느냐에 따라 뜻이 바뀐다.**
+ * 봇 답장은 그 자리에서 바로 해석하니 상관없었지만, 2026-12-28 부터 `!일정` 이 공유 링크로
+ * 답하면서(`commands.ts` `handleSchedule`) 해석하는 자리가 **둘**이 됐다 — 답장 시점과,
+ * 카톡 크롤러가 그림을 긁는 시점. 자정을 넘겨 긁으면 `내일` 이 하루 밀린다.
+ * → 그래서 답장 시점에 **한 번** 절대 값으로 고정하고(`resolveRunRange`), 조회
+ *   (`fetchMyRuns`)도 그림·착지 화면도 이 값만 읽는다. 링크 토큰은 이 값을 만료 시각과
+ *   scope 바이트로 싣는다(`share/server/share-token.ts`).
+ *
+ * - `week` — 그 주 전부. 시각 미정 런도 보인다.
+ * - `day` — 그 KST 날짜 하루. 주차는 날짜에서 나온다(`runRangeWeekKey`) — 따로 들고 다니지
+ *   않는 이유는 두 값이 어긋날 자리를 만들지 않기 위해서다.
+ * - `weekday` — 그 주 안에서 그 요일만(ISO 1=월 … 7=일).
+ */
+export type RunRange =
+  | { readonly kind: "week"; readonly weekKey: string }
+  | { readonly kind: "day"; readonly dayKey: string }
+  | { readonly kind: "weekday"; readonly weekKey: string; readonly isoWeekday: number };
+
+/** 사람이 친 범위를 **지금 기준으로** 확정한다. 주차는 `weekAnchor` 하나가 정한다. */
+export function resolveRunRange(scope: DayScope, now: Date): RunRange {
+  const anchor = weekAnchor(scope, now);
+  switch (scope.kind) {
+    case "week":
+      return { kind: "week", weekKey: getWeekKey(anchor) };
+    case "day":
+      return { kind: "day", dayKey: kstDayKey(anchor) };
+    case "weekday":
+      return {
+        kind: "weekday",
+        weekKey: getWeekKey(anchor),
+        isoWeekday: scope.isoWeekday,
+      };
+  }
+}
+
+/**
+ * 범위가 걸친 **주차 키**. 날짜 범위는 그 날짜 00:00 KST 가 속한 주다.
+ * ★ 목요일 00:00 은 새 주의 첫 순간이라(`getWeekStart` 가 포함 경계) 목요일 날짜는 언제나
+ *   그 목요일부터 시작하는 주로 간다 — 위 `weekAnchor` 의 수요일 버그가 바로 이 자리였다.
+ */
+export function runRangeWeekKey(range: RunRange): string {
+  return range.kind === "day" ? getWeekKey(kstMoment(range.dayKey, 0)) : range.weekKey;
+}
+
+/**
+ * 범위가 **끝나는 순간**(배타 경계). 주 범위·요일 범위는 그 주의 끝(다음 목요일 00:00 KST),
+ * 날짜 범위는 그 날의 끝(다음 날 00:00 KST)이다.
+ *
+ * ★ 공유 링크의 만료가 이 값이다(`share-token.ts`). 담고 있는 범위가 지나면 그림은
+ *   **지난 일정**을 말하게 되므로 링크가 닫히는 편이 낫다 — `!숙제` 링크가 주간 초기화에
+ *   닫히는 것과 같은 이유다.
+ */
+export function runRangeEnd(range: RunRange): Date {
+  return range.kind === "day"
+    ? kstMoment(range.dayKey, DAY_MINUTES)
+    : weekEndOfKey(range.weekKey);
+}
+
 /** 날짜 토막에 걸리는가. 시각 미정(`scheduled_at is null`)은 **주 단위에서만** 보인다. */
-function matchesScope(scheduledAt: Date | null, scope: DayScope, now: Date): boolean {
-  if (scope.kind === "week") return true;
+function matchesRange(scheduledAt: Date | null, range: RunRange): boolean {
+  if (range.kind === "week") return true;
   if (scheduledAt === null) return false;
 
   /*
-    상대 날짜(오늘·내일·모레)는 **오프셋 하나**로 들어온다(`DayScope` 주석, 2026-10-04).
-    `!보스` 가 같은 말을 받게 되면서 표를 한 벌로 모은 결과이고, 여기서는 종류가 줄어
-    줄 수가 함께 줄었다.
+    상대 날짜(오늘·내일·모레)는 `resolveRunRange` 에서 **날짜 키로 이미 고정**돼 온다.
+    여기서 `now` 를 다시 보면 해석하는 자리가 둘이 되어, 자정을 넘긴 순간 둘이 갈린다.
   */
-  if (scope.kind === "day") {
-    return (
-      kstDayKey(scheduledAt) === kstDayKey(addKstDays(now, scope.dayOffset))
-    );
-  }
+  if (range.kind === "day") return kstDayKey(scheduledAt) === range.dayKey;
   /*
     ⚠️ **`!일정 토` 는 요일로 "거른다", `!보스 토` 는 요일로 "날짜를 고른다".** 같은 말을
        서로 다르게 해석하는 것이 아니다 — `토` → ISO 6 은 두 명령이 같은
@@ -84,7 +158,7 @@ function matchesScope(scheduledAt: Date | null, scope: DayScope, now: Date): boo
        앞으로 오는 그 날을 만든다. 조회에는 과거가 포함되고 등록에는 포함되지 않으니
        두 동작은 어차피 같을 수 없다.
   */
-  return kstIsoWeekday(scheduledAt) === scope.isoWeekday;
+  return kstIsoWeekday(scheduledAt) === range.isoWeekday;
 }
 
 /**
@@ -133,6 +207,17 @@ export interface MyRun {
   /** `boss_difficulties.short_name` — `익세` · `하대` · `하카` · `노유`. */
   readonly shortName: string;
   /**
+   * `party_runs.boss_difficulty_id` — **공유 그림의 보스 아이콘을 고르는 열쇠**(`bossIconSrc`).
+   *
+   * ★ 2026-12-28 에 더했다. `!일정` 이 `!숙제` 처럼 카드 그림으로 답하게 되면서 평문에는
+   *   쓸 일이 없던 이 값이 필요해졌다(`RemainingBoss.bossDifficultyId` 를 더한 것과 같은 이유).
+   *   RPC(`user_week_runs`)는 건드리지 않고 묶음 id 를 읽는 그 왕복에서 함께 받는다
+   *   (`loadRunColumns` — OUT 컬럼을 늘리려면 함수를 지웠다 다시 만들어야 한다).
+   * ⚠️ 못 읽으면 `null` 이다. 그림은 그 자리를 줄임말(`shortName`) 칩으로 떨어뜨린다 —
+   *    아이콘이 없는 보스와 같은 길이다. 일정을 못 보여 주는 것보다 낫다.
+   */
+  readonly bossDifficultyId: string | null;
+  /**
    * ★ **묶음** — `!일정` 이 끊는 축(2026-10-16, 2단계).
    *
    * 웹 시간표와 **같은 함수**(`groupConsecutiveRuns`)가 이 값으로 끊는다. 봇만 파티로
@@ -174,30 +259,44 @@ export interface MyRun {
  * 죽는다. 파티 수는 한 자릿수라 왕복 하나가 훨씬 싸다.
  */
 /**
- * 런 id → 묶음 id. **RPC 를 건드리지 않고 묶음축을 얻는 방법**이다.
+ * 런 id → 묶음 id · 보스 id. **RPC 를 건드리지 않고 두 칸을 얻는 방법**이다.
  *
- * `user_week_runs` 는 `bundle_id` 를 돌려주지 않는데, OUT 컬럼을 늘리려면 함수를 지웠다
- * 다시 만들어야 하고(Postgres 는 `create or replace` 로 OUT 을 못 바꾼다) 그 사이 봇이
- * 부르면 죽는다 — `loadPartyNames` 가 이름에 대해 이미 같은 판단을 한 자리이고, 여기서도
- * 같은 값을 치른다(한 주 런은 많아도 수십 건이라 왕복 하나가 훨씬 싸다).
+ * `user_week_runs` 는 `bundle_id` 도 `boss_difficulty_id` 도 돌려주지 않는데, OUT 컬럼을
+ * 늘리려면 함수를 지웠다 다시 만들어야 하고(Postgres 는 `create or replace` 로 OUT 을 못
+ * 바꾼다) 그 사이 봇이 부르면 죽는다 — `loadPartyNames` 가 이름에 대해 이미 같은 판단을 한
+ * 자리이고, 여기서도 같은 값을 치른다(한 주 런은 많아도 수십 건이라 왕복 하나가 훨씬 싸다).
  *
- * ★ 못 읽으면 **빈 지도**를 돌려준다. 그러면 전부 `null` 이 되어 묶기가 파티로 떨어지는데,
- *   그것은 2026-10-16 **이전과 똑같은 동작**이다 — 일정을 못 보여 주는 것보다 낫다.
+ * ★ 이름이 `loadRunBundleIds` 였다(2026-10-16). 2026-12-28 에 공유 그림의 아이콘 열쇠
+ *   (`boss_difficulty_id`)를 **같은 왕복**에 얹으면서 이름이 뜻과 어긋나 바꿨다 — 같은 행을
+ *   두 번 읽는 왕복을 하나 더 만들 이유가 없다.
+ * ★ 못 읽으면 **빈 지도**를 돌려준다. 그러면 전부 `null` 이 되어 묶기가 파티로 떨어지고
+ *   (2026-10-16 **이전과 똑같은 동작**) 그림은 아이콘 대신 줄임말을 그린다 — 일정을 못
+ *   보여 주는 것보다 낫다.
  */
-async function loadRunBundleIds(
+interface RunColumns {
+  readonly bundleId: string | null;
+  readonly bossDifficultyId: string;
+}
+
+async function loadRunColumns(
   db: AdminDb,
   runIds: readonly string[],
-): Promise<ReadonlyMap<string, string | null>> {
+): Promise<ReadonlyMap<string, RunColumns>> {
   if (runIds.length === 0) return new Map();
   const result = await db
     .from("party_runs")
-    .select("id,bundle_id")
+    .select("id,bundle_id,boss_difficulty_id")
     .in("id", [...runIds]);
   if (result.error !== null) {
-    console.warn(`[bot] 런 묶음 조회 실패: ${result.error.message}`);
+    console.warn(`[bot] 런 묶음·보스 조회 실패: ${result.error.message}`);
     return new Map();
   }
-  return new Map((result.data ?? []).map((row) => [row.id, row.bundle_id]));
+  return new Map(
+    (result.data ?? []).map((row) => [
+      row.id,
+      { bundleId: row.bundle_id, bossDifficultyId: row.boss_difficulty_id },
+    ]),
+  );
 }
 
 async function loadPartyNames(
@@ -213,32 +312,55 @@ async function loadPartyNames(
   return new Map((result.data ?? []).map((row) => [row.id, row.name]));
 }
 
+export interface FetchMyRunsOptions {
+  /**
+   * 일정 조회(RPC) 자체가 실패하면 **던진다.** 기본은 `false` — 빈 목록으로 접는다.
+   *
+   * ★ 둘로 가른 이유는 받는 쪽이 할 수 있는 일이 달라서다. 봇은 2026-08 부터 빈 목록으로 접어
+   *   왔고(그 동작은 이번에 바꾸지 않는다), 공유 착지 화면·그림은 빈 목록을 받으면
+   *   *"잡힌 일정이 없어요"* 라고 **틀린 말을 자신 있게** 한다. 그쪽은 던짐을 받아 오류 상태
+   *   (`/s/<토큰>`)나 500(`card.png`)으로 말한다.
+   * ⚠️ 곁가지 조회(파티 이름 · 묶음/보스 · 클리어)는 어느 쪽이든 **접는다** — 그것들이 빠져도
+   *    일정 자체는 맞게 보인다(각 함수 머리말의 폴백).
+   */
+  readonly throwOnError?: boolean;
+}
+
+/**
+ * 내 런을 **확정된 범위**(`RunRange`) 안에서 읽는다.
+ *
+ * ★ 2026-12-28 에 `(scope, now)` 대신 `range` 를 받게 됐다. 상대 범위를 여기서 해석하면
+ *   봇 답장과 공유 그림이 **서로 다른 시각에** 해석해 결과가 갈린다(`RunRange` 머리말).
+ *   봇은 `resolveRunRange(scope, now)` 로 한 번 고정해 넘기고, 그림·착지 화면은 토큰에서
+ *   복원한 같은 값을 넘긴다.
+ */
 export async function fetchMyRuns(
   db: AdminDb,
   userId: string,
-  scope: DayScope,
-  now: Date,
+  range: RunRange,
+  options: FetchMyRunsOptions = {},
 ): Promise<readonly MyRun[]> {
   /*
-    주차 오프셋만큼 **KST 로 7일씩** 민 시점의 주차 키를 쓴다. 단순히 `+7*24h` 를 더하지
-    않는 이유는 KST 에 서머타임이 없더라도 `addKstDays` 가 달력 기준이라 경계에서 안전하기
-    때문이다. 주차 경계 자체(목 00:00)는 `getWeekKey` 가 안다 — 여기서 다시 계산하지 않는다.
+    주차 키는 범위가 이미 갖고 있다(`resolveRunRange` 가 `weekAnchor` 로 낸 값). 주차 경계
+    자체(목 00:00)는 `getWeekKey` 가 안다 — 여기서 다시 계산하지 않는다.
   */
-  const anchor = weekAnchor(scope, now);
   const result = await db.rpc("user_week_runs", {
     p_user_id: userId,
-    p_week_key: getWeekKey(anchor),
+    p_week_key: runRangeWeekKey(range),
   });
   if (result.error !== null) {
+    if (options.throwOnError === true) {
+      throw new Error(`[bot] 내 일정 조회 실패: ${result.error.message}`);
+    }
     console.warn(`[bot] 내 일정 조회 실패: ${result.error.message}`);
     return [];
   }
   const rows = result.data ?? [];
 
   const runIds = [...new Set(rows.map((row) => row.run_id))];
-  const [nameById, bundleIdByRun, clearedRunIds, clearedElsewhere] = await Promise.all([
+  const [nameById, columnsByRun, clearedRunIds, clearedElsewhere] = await Promise.all([
     loadPartyNames(db, [...new Set(rows.map((row) => row.party_id))]),
-    loadRunBundleIds(db, runIds),
+    loadRunColumns(db, runIds),
     /*
       내가 잡은 런. `run_id` 는 넥슨 동기화가 붙여 준다(R5-G) — 여기서 새로 판정하지 않고
       **이미 붙어 있는 것을 읽기만** 한다. 판정이 두 벌이 되면 웹 시간표와 봇이 서로 다른
@@ -285,13 +407,48 @@ export async function fetchMyRuns(
         nameById.get(row.party_id) ??
         (row.party_no === null ? "" : `${String(row.party_no)}파티`),
       shortName: row.short_name,
+      // 못 읽었으면 `null` → 그림이 아이콘 대신 줄임말 칩을 그린다(`MyRun.bossDifficultyId`).
+      bossDifficultyId: columnsByRun.get(row.run_id)?.bossDifficultyId ?? null,
       // 못 읽었으면 `null` → 묶기가 파티로 떨어진다(= 적용 전 동작).
-      bundleId: bundleIdByRun.get(row.run_id) ?? null,
+      bundleId: columnsByRun.get(row.run_id)?.bundleId ?? null,
       characterName: row.character_name,
       cleared: clearedRunIds.has(row.run_id),
       clearedElsewhere: clearedElsewhere.has(row.run_id),
     }))
-    .filter((run) => matchesScope(run.scheduledAt, scope, now));
+    .filter((run) => matchesRange(run.scheduledAt, range));
+}
+
+/**
+ * ═════════════════════════════════════════════════════════════════════════════
+ * `!일정` 의 세 갈래 — **목록 기준의 유일한 소유자** (2026-12-28)
+ * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * - `remaining` — **남은 일정.** 내가 안 잡았고(`!cleared`) 데려가는 캐릭터도 이번 주기에 그
+ *   보스를 안 깼다(`!clearedElsewhere`). 목록·그림이 그리는 것은 이것뿐이다.
+ * - `cleared` — **클리어한 일정.** 이 일정에 붙은 켜진 클리어가 있다. 목록에서 빼고 개수로만
+ *   말한다(발주 지시 2026-08-21: *"클리어된것도 보여줄필욘 없지"*).
+ * - `alreadyCleared` — **이미 깬 캐릭터로 잡힌 일정.** 일정은 살아 있고 파티는 그 사람을
+ *   기다리는데 그 캐릭터로는 깰 수 없다. "남은 일정"도 "클리어"도 아니라 따로 경고한다.
+ *
+ * ★ 이 판정이 **한 함수**인 이유: 2026-12-28 부터 같은 목록을 그리는 자리가 셋이 됐다 —
+ *   봇 평문(`commands.ts` `handleSchedule`, 링크를 보낼지도 이것으로 정한다), 공유 그림
+ *   (`card.png`), 착지 화면(`/s/<토큰>`). 셋이 각자 `filter` 를 적으면 봇은 "남은 일정이 있다"며
+ *   링크를 보냈는데 그림은 "남은 일정 없음"을 그리는 날이 온다.
+ * ⚠️ 순서는 입력 그대로다(RPC 가 `scheduled_at` 오름차순으로 준다). 묶기(`groupConsecutiveRuns`)가 그
+ *    순서를 전제하므로 여기서 다시 정렬하지 않는다.
+ */
+export interface MyRunPartition {
+  readonly remaining: readonly MyRun[];
+  readonly cleared: readonly MyRun[];
+  readonly alreadyCleared: readonly MyRun[];
+}
+
+export function partitionMyRuns(runs: readonly MyRun[]): MyRunPartition {
+  return {
+    remaining: runs.filter((run) => !run.cleared && !run.clearedElsewhere),
+    cleared: runs.filter((run) => run.cleared),
+    alreadyCleared: runs.filter((run) => !run.cleared && run.clearedElsewhere),
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -299,13 +456,15 @@ export async function fetchMyRuns(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /*
- * ★ `RunGroup` 과 `groupRuns` 는 **`lib/domain/run-grouping.ts` 로 옮겼다**
+ * ★ `RunGroup` 과 `groupRuns` 는 **`lib/domain/run-grouping.ts` 로 옮겼었다**
  *   (2026-08-19 — 대시보드의 '가장 가까운 일정' 카드가 같은 모양을 그려야 하는데,
  *   클라이언트 컴포넌트는 이 모듈을 import 할 수 없다. `AdminDb` 를 끌고 오기 때문이다).
- *   여기서 다시 내보내는 이유는 `commands.ts` 가 봇 관련 심볼을 한 곳에서 가져가기
- *   때문이고, 규칙 자체는 이제 순수 로직 파일 하나가 소유한다.
+ *   `groupRuns` 자체는 호출처가 없어져 2026-12-28 에 그 파일에서도 지웠다.
+ * ★ **여기서 다시 내보내던 줄은 2026-12-28 에 지웠다.** 유일한 소비자였던 `!일정` 평문 묶음
+ *   목록이 공유 그림 링크로 바뀌었다(`commands.ts` `handleSchedule` 머리말). 묶음 경계는 이제
+ *   `share/server/schedule-card-view.ts` 가 `groupConsecutiveRuns` 로 직접 긋는다 — 같은 파일의
+ *   같은 규칙이므로 웹 시간표 · 그림 · 착지 화면의 묶음 수가 갈라지지 않는다.
  */
-export { groupRuns, type RunGroup } from "@/lib/domain/run-grouping";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 결정석 수익

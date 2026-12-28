@@ -15,9 +15,9 @@ import "server-only";
  * ─────────────────────────────────────────────────────────────────────────────
  * 세션(`features/auth/server/session.ts`)과 런너 서명(`features/bot/server/signature.ts`)이
  * 이미 같은 문제를 같은 방식으로 풀어 놨다 — **상태를 저장하지 않고 HMAC 으로 묶는다.**
- * 여기서는 그 선택이 더 분명하다. 토큰이 사는 시간은 길어야 **한 주**이고(아래 참조),
- * 폐기할 일이 생기면 `SESSION_SECRET` 교체 하나로 전부 죽는다. 주마다 쌓이고 주마다
- * 쓸모없어지는 행을 표에 적립할 이유가 없다.
+ * 여기서는 그 선택이 더 분명하다. 토큰이 사는 시간은 길어야 **한 달**이고(월간 `!검마`
+ * 링크 — 아래 표), 대부분은 한 주 안이다. 폐기할 일이 생기면 `SESSION_SECRET` 교체 하나로
+ * 전부 죽는다. 주마다 쌓이고 주마다 쓸모없어지는 행을 표에 적립할 이유가 없다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * 키는 **`SESSION_SECRET` 에서 파생한다 — 새 환경변수를 만들지 않는다**
@@ -39,7 +39,7 @@ import "server-only";
  *   담으면 토큰이 두 배가 되고, 카톡 한 줄에서 주소가 두 줄로 접힌다.
  * - `exp` 는 epoch 초 **uint32 BE**(2106년까지). 만료는 토큰 **안**에 있다 — 주소에
  *   쿼리로 붙이면 사용자가 고칠 수 있고, 그러면 만료가 아니다.
- * - `scope` 는 `weekly`/`monthly` 1바이트. **지금은 `weekly` 만 발급한다**(§아래).
+ * - `scope` 는 1바이트. 무엇을 담은 링크인지 정한다(아래 표).
  * - `mac` 은 HMAC-SHA256 을 **앞 16바이트로 자른 것**이다. 자르기는 RFC 2104 가 허용하는
  *   방식이고 128비트는 위조에 2^128 을 요구한다. 32바이트를 다 싣는 값은 토큰 22자인데,
  *   그 22자가 사 주는 보안은 "2^128 이 모자랄 때"뿐이라 사실상 0이다.
@@ -49,17 +49,63 @@ import "server-only";
  *    못하고, 토큰 없이는 어떤 화면도 열리지 않는다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * 만료 = **다음 주간 초기화(KST 목요일 00:00)**
+ * scope 바이트 — **형식(51자)은 그대로 두고 값만 늘렸다** (2026-12-28)
  * ─────────────────────────────────────────────────────────────────────────────
- * 담고 있는 것이 "이번 주 남은 보스"라서, 초기화를 넘기면 그림이 **틀린 말**이 된다.
+ *   코드      뜻                          만료(= 토큰 안의 exp)
+ *   1         숙제 · 주간(`!숙제`)        다음 주간 초기화
+ *   2         숙제 · 월간(`!검마`)        다음 **월간** 초기화(다음 달 1일 00:00 KST)
+ *   3         일정 · 한 주(`!일정` · `!일정 다음주`)  그 주의 끝(그 주 다음 목요일 00:00)
+ *   4         일정 · 하루(`!일정 오늘|내일|모레`)    그 날의 끝(다음 날 00:00)
+ *   11 ~ 17   일정 · 요일(`!일정 월` … `!일정 일`, 10 + ISO 요일)  그 주의 끝
+ *
+ * 발주 지시(2026-12-28): *"!일정도 !숙제 처럼 카드형식으로 공유하게 바꿔줘"*.
+ * ★ **1 · 2 는 한 비트도 바꾸지 않았다.** 방에 돌아다니는 `!숙제` 링크가 계속 검증돼야 한다.
+ *   토큰 형식(길이 · 버전 글자 · 파생 라벨)을 바꾸면 그날 나가 있던 링크가 전부 404 가 된다 —
+ *   1바이트를 미리 비워 둔 이유가 바로 이날을 위해서였다(`ShareScope` 머리말).
+ * ★ **일정의 범위(주차 · 날짜)는 바이트가 아니라 만료에서 복원한다.** 만료 − 1초는 언제나
+ *   그 범위의 마지막 순간이라(주 범위는 수요일 23:59:59, 날짜 범위는 그날 23:59:59), 거기서
+ *   주차 키·날짜 키를 그대로 뽑으면 된다(`decodeScope`). 새 바이트가 필요 없고, 둘이 어긋날
+ *   자리도 없다 — 같은 값 하나가 "언제까지"와 "무엇을"을 함께 말한다.
+ *   그래서 **`오늘` 은 서명 시점에 절대 날짜로 굳는다.** 자정을 넘겨 카톡이 늦게 긁어도
+ *   그림은 그 날짜를 그린다(하루 밀리지 않는다).
+ * ★ 요일 값만 바이트에 담는다 — 요일 범위의 만료는 주 범위와 같은 순간이라 만료로는 요일을
+ *   가를 수 없다.
+ * ★ **2 가 처음으로 발급된다**(2026-12-28, 발주 지시 *"!숙제 그냥 다 끝냈다고 하지말고 박수
+ *   사진 보내주는거 어떰 ㅋㅋ"*). `!검마` 가 **남은 월간 보스 0** 일 때 박수 카드 링크로 답한다.
+ *   바이트 값은 그대로이고 바뀐 것은 만료뿐이다 — 그때까지 2 는 발급된 적이 없어서, 만료 규칙을
+ *   바꿔도 깨지는 링크가 하나도 없다(검증은 만료를 토큰 **안**에서 읽으므로 규칙과 무관하다).
+ *   왜 월간 초기화인가: 월간 목록이 담은 것은 "이번 **달** 남은 보스"라, 주간 초기화에 닫으면
+ *   목요일마다 멀쩡한 그림이 404 가 된다. 담은 범위가 끝나는 순간에 닫는다는 아래 원칙 그대로다.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 만료 = **담은 범위가 끝나는 순간**
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 숙제 링크가 담은 것은 "이번 주 남은 보스"라서, 초기화를 넘기면 그림이 **틀린 말**이 된다.
  * 틀린 그림을 계속 보여 주느니 링크가 닫히는 편이 낫다 — 닫히면 사람은 `!숙제` 를 다시
  * 친다. ⚠️ 수요일 밤에 친 링크는 수명이 몇 분일 수 있다. 그게 정확한 동작이다.
+ * 일정 링크도 같은 원칙이다 — 범위가 지나면 그 일정은 지난 것이다(`runRangeEnd`).
+ * `!일정 다음주` 링크는 그래서 **그다음 리셋**까지 산다. 최대 수명은 2주 남짓이다.
+ * 월간 숙제 링크(`!검마`)는 **다음 달 1일 00:00 KST** 에 닫힌다 — 1일에 받으면 한 달 가까이 산다.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 토큰 없는 주소 하나 — **`/s/clap`** (2026-12-28)
+ * ─────────────────────────────────────────────────────────────────────────────
+ * `!숙제 <닉네임>` 이 그 캐릭터의 남은 보스 0 일 때 보내는 **데이터 없는 박수 카드**다
+ * (`buildClapUrl`). 아무의 데이터도 싣지 않으므로 자물쇠가 필요 없고, 그래서 토큰도 없다.
+ * ⚠️ 글자는 **고정**이다. 쿼리로 문구를 받지 않는다 — 받는 순간 누구나 우리 주소로 아무 말이나
+ *    적힌 카드를 만들 수 있다. 쿼리는 `t` 하나뿐이고 그것도 캐시를 가르는 데만 쓴다(아래).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 
+import {
+  runRangeEnd,
+  type RunRange,
+} from "@/features/bot/server/bot-repo";
 import { requireEnv } from "@/lib/env";
-import { formatKst, getNextReset } from "@/lib/time/week";
+import { kstMonthKey, shiftMonthKey } from "@/features/income/lib/week-range";
+import { kstDayKey, kstMoment } from "@/lib/time/kst-wallclock";
+import { formatKst, getNextReset, getWeekKey } from "@/lib/time/week";
 
 /** 토큰 버전. 서명 대상에 함께 들어가므로 버전만 바꿔치기할 수 없다. */
 const TOKEN_VERSION = "1";
@@ -84,26 +130,142 @@ const TOKEN_BYTES = BODY_BYTES + MAC_BYTES;
 export const SHARE_TOKEN_LENGTH = 1 + Math.ceil((TOKEN_BYTES * 8) / 6);
 
 /**
- * 어느 목록을 담은 링크인가.
+ * 숙제(남은 보스) 링크의 범위 — `!숙제` 는 `weekly`, `!검마` 는 `monthly`.
  *
- * ★ **지금 발급되는 것은 `weekly`(`!숙제`) 뿐이다.** `monthly`(`!검마`)를 바이트로 미리
- *   잡아 둔 이유는, 나중에 붙일 때 **토큰 형식을 바꾸지 않기 위해서**다. 형식이 바뀌면
- *   그날 돌아다니던 링크가 전부 404 가 된다. 1바이트를 미리 비워 두는 값이 그보다 싸다.
+ * ★ `monthly` 는 2026-12-28 까지 **발급된 적이 없었다.** 바이트로 미리 잡아 둔 이유는, 나중에
+ *   붙일 때 **토큰 형식을 바꾸지 않기 위해서**였다. 형식이 바뀌면 그날 돌아다니던 링크가 전부
+ *   404 가 된다. 1바이트를 미리 비워 두는 값이 그보다 싸다 — 2026-12-28 에 `!일정` 이 바로 그
+ *   자리에 붙었고(아래 `ScheduleShareScope`), 같은 날 `!검마` 가 남은 보스 0 일 때 `monthly`
+ *   링크를 처음 발급하기 시작했다(박수 카드 — 머리말 표 아래 ★).
  */
-export type ShareScope = "weekly" | "monthly";
+export type HomeworkShareScope = "weekly" | "monthly";
 
-const SCOPE_CODE: Record<ShareScope, number> = { weekly: 1, monthly: 2 };
-const SCOPE_BY_CODE = new Map<number, ShareScope>([
-  [1, "weekly"],
-  [2, "monthly"],
-]);
+/**
+ * 일정 링크의 범위 — `!일정` 이 답장 시점에 **절대 값으로 확정한** 범위(`resolveRunRange`).
+ *
+ * ★ 상대 범위(`DayScope` — `내일` · `다음주`)를 싣지 않는다. 그림은 크롤러가 주소를 열 때
+ *   그리므로, 상대 범위를 실으면 그 시각에 다시 해석되어 자정을 넘긴 순간 `내일` 이 하루
+ *   밀린다(`bot-repo.ts` `RunRange` 머리말).
+ */
+export interface ScheduleShareScope {
+  readonly kind: "schedule";
+  readonly range: RunRange;
+}
 
-export interface ShareClaim {
+/**
+ * 어느 목록을 담은 링크인가 — **서명하는 쪽이 넘기는 값.**
+ *
+ * ⚠️ 2026-12-28 에 넓어졌다. 풀어서 돌려주는 값(`ShareClaim`)은 `kind` 로 갈리는 합 타입이라,
+ *    숙제 화면(`card.png` · `/s/<토큰>`)이 일정 링크를 숙제로 그리는 일은 **컴파일이 막는다** —
+ *    `claim.scope` 는 `kind === "homework"` 로 좁힌 뒤에만 읽힌다.
+ */
+export type ShareScope = HomeworkShareScope | ScheduleShareScope;
+
+/* scope 바이트 — 값의 뜻과 만료 규칙은 이 파일 머리말의 표에 있다. */
+const SCOPE_CODE_WEEKLY = 1;
+const SCOPE_CODE_MONTHLY = 2;
+const SCOPE_CODE_SCHEDULE_WEEK = 3;
+const SCOPE_CODE_SCHEDULE_DAY = 4;
+/** 요일 범위 = 10 + ISO 요일(1=월 … 7=일) → 11 ~ 17. */
+const SCOPE_CODE_SCHEDULE_WEEKDAY_BASE = 10;
+
+/**
+ * 만료 − 1초 = **범위의 마지막 순간.** 일정 범위를 복원하는 기준점이다.
+ * 만료는 epoch **초**로 실리므로(`exp`) 1초를 빼면 반드시 같은 범위 안이다.
+ */
+const RANGE_ANCHOR_BACKOFF_MS = 1000;
+
+interface ShareClaimBase {
   /** `app_users.id` */
   readonly userId: string;
-  readonly scope: ShareScope;
   /** 만료 시각(epoch 초). 화면이 "언제까지 유효한가"를 말할 수 있게 함께 돌려준다. */
   readonly expiresAt: Date;
+}
+
+/** 숙제 링크(scope 1 · 2). */
+export interface HomeworkShareClaim extends ShareClaimBase {
+  readonly kind: "homework";
+  readonly scope: HomeworkShareScope;
+}
+
+/** 일정 링크(scope 3 · 4 · 11~17). 범위는 만료에서 복원한 **절대 값**이다. */
+export interface ScheduleShareClaim extends ShareClaimBase {
+  readonly kind: "schedule";
+  readonly range: RunRange;
+}
+
+export type ShareClaim = HomeworkShareClaim | ScheduleShareClaim;
+
+/** 서명할 범위 → scope 바이트. */
+function encodeScope(scope: ShareScope): number {
+  if (scope === "weekly") return SCOPE_CODE_WEEKLY;
+  if (scope === "monthly") return SCOPE_CODE_MONTHLY;
+  switch (scope.range.kind) {
+    case "week":
+      return SCOPE_CODE_SCHEDULE_WEEK;
+    case "day":
+      return SCOPE_CODE_SCHEDULE_DAY;
+    case "weekday":
+      return SCOPE_CODE_SCHEDULE_WEEKDAY_BASE + scope.range.isoWeekday;
+  }
+}
+
+/**
+ * 서명할 범위 → 만료. 주간 숙제는 다음 주간 초기화, 월간 숙제는 다음 월간 초기화, 일정은 그
+ * 범위가 끝나는 순간(`runRangeEnd`).
+ *
+ * ★ 만료를 인자로 받지 않는 원칙은 그대로다(`signShareToken` 머리말) — 범위가 만료를 정한다.
+ */
+function expiryOf(scope: ShareScope, now: Date): Date {
+  if (scope === "weekly") return getNextReset(now);
+  if (scope === "monthly") return getNextMonthlyReset(now);
+  return runRangeEnd(scope.range);
+}
+
+/**
+ * 다음 **월간** 초기화 — 다음 달 1일 00:00 KST. 인게임 월간 초기화는 달력 1일이다(§1).
+ *
+ * ★ 달 키 산술은 원장 화면의 것을 그대로 쓴다(`kstMonthKey` · `shiftMonthKey` — 12월 → 다음 해
+ *   1월을 거기서 이미 푼다). 1일 00:00 의 순간은 `kstMoment` 가 낸다 — `reset-window.ts` 가 이번
+ *   달 1일을 내는 방식과 같다. 1일 00:00:00 정각에 서명해도 다음 달 1일이라 만료가 지금보다 뒤다.
+ */
+function getNextMonthlyReset(now: Date): Date {
+  return kstMoment(`${shiftMonthKey(kstMonthKey(now), 1)}-01`, 0);
+}
+
+/**
+ * scope 바이트 + 만료 → 무엇을 담은 링크인가. **모르는 값이면 `null`.**
+ *
+ * ★ 일정 범위의 주차 키·날짜 키는 `만료 − 1초` 에서 뽑는다(머리말 표 아래 ★). 서명 쪽은
+ *   `runRangeEnd` 로 만료를 냈으므로 이 역함수가 언제나 같은 범위를 돌려준다:
+ *     주 범위   `weekEndOfKey(k) − 1초` = 그 주 수요일 23:59:59 → `getWeekKey` = k
+ *     날짜 범위 `다음 날 00:00 − 1초`  = 그날 23:59:59          → `kstDayKey`  = 그날
+ */
+function decodeScope(
+  code: number,
+  expiresAt: Date,
+):
+  | { readonly kind: "homework"; readonly scope: HomeworkShareScope }
+  | { readonly kind: "schedule"; readonly range: RunRange }
+  | null {
+  if (code === SCOPE_CODE_WEEKLY) return { kind: "homework", scope: "weekly" };
+  if (code === SCOPE_CODE_MONTHLY) return { kind: "homework", scope: "monthly" };
+
+  const anchor = new Date(expiresAt.getTime() - RANGE_ANCHOR_BACKOFF_MS);
+  if (code === SCOPE_CODE_SCHEDULE_WEEK) {
+    return { kind: "schedule", range: { kind: "week", weekKey: getWeekKey(anchor) } };
+  }
+  if (code === SCOPE_CODE_SCHEDULE_DAY) {
+    return { kind: "schedule", range: { kind: "day", dayKey: kstDayKey(anchor) } };
+  }
+  const isoWeekday = code - SCOPE_CODE_SCHEDULE_WEEKDAY_BASE;
+  if (isoWeekday >= 1 && isoWeekday <= 7) {
+    return {
+      kind: "schedule",
+      range: { kind: "weekday", weekKey: getWeekKey(anchor), isoWeekday },
+    };
+  }
+  return null;
 }
 
 /**
@@ -150,7 +312,8 @@ function bytesToUuid(bytes: Buffer): string {
 }
 
 /**
- * 링크 토큰을 만든다. 만료는 **다음 주간 초기화**다.
+ * 링크 토큰을 만든다. 만료는 **담은 범위가 끝나는 순간**이다 — 주간 숙제는 다음 주간 초기화,
+ * 월간 숙제는 다음 달 1일, 일정은 그 주·그 날의 끝(`expiryOf`).
  *
  * ★ 만료를 인자로 받지 않는다. 받는 순간 "이 화면만 한 달짜리로" 같은 요청이 들어오고,
  *   그러면 초기화 뒤에도 살아 있는 — 즉 **틀린 숫자를 말하는** 링크가 생긴다.
@@ -165,11 +328,19 @@ export function signShareToken(
     throw new Error("[share/token] userId 가 UUID 형식이 아닙니다.");
   }
 
-  const expiresAt = getNextReset(now);
+  const expiresAt = expiryOf(scope, now);
+  /*
+    ⚠️ 이미 끝난 범위로는 서명하지 않는다. 그런 토큰은 태어나자마자 404 라, 방에는 **깨진
+       카드**가 뜬다. 호출부는 언제나 지금 이후의 범위를 넘기므로(`resolveRunRange`) 여기
+       걸리면 발급 쪽 버그다 — 조용히 넘기지 않고 던진다.
+  */
+  if (expiresAt.getTime() <= now.getTime()) {
+    throw new Error("[share/token] 이미 끝난 범위로는 링크를 만들 수 없습니다.");
+  }
   const body = Buffer.alloc(BODY_BYTES);
   uid.copy(body, 0);
   body.writeUInt32BE(Math.floor(expiresAt.getTime() / 1000), UID_BYTES);
-  body.writeUInt8(SCOPE_CODE[scope], UID_BYTES + EXP_BYTES);
+  body.writeUInt8(encodeScope(scope), UID_BYTES + EXP_BYTES);
 
   return TOKEN_VERSION + Buffer.concat([body, macOf(body)]).toString("base64url");
 }
@@ -229,6 +400,22 @@ export function buildShareUrl(
   return `${origin}/s/${token}?${SHARE_BUST_PARAM}=${formatShareBust(now)}`;
 }
 
+/** 데이터 없는 박수 카드의 착지 화면. 정적 세그먼트라 `/s/[token]` 보다 먼저 잡힌다. */
+export const PUBLIC_CLAP_PATH = "/s/clap";
+
+/**
+ * `!숙제 <닉네임>` 이 **그 캐릭터의 남은 보스 0** 일 때 보내는 한 줄 — `/s/clap?t=HHmmss`.
+ *
+ * ★ 토큰이 없다. 아무의 데이터도 싣지 않는 그림이라 자물쇠가 지킬 것이 없다(머리말 끝 문단).
+ * ★ `t` 는 `buildShareUrl` 과 같은 이유로 붙인다 — 같은 답장이 두 번 나가면 도배 방지가 글자를
+ *   바꾸고, 주소가 매번 다르면 그 일이 아예 일어나지 않는다(그 함수 머리말).
+ * ⚠️ **문구를 쿼리로 넘기지 않는다.** 주소에 글자를 실을 수 있게 되면 누구나 우리 도메인으로
+ *    아무 말이나 적힌 카드를 만든다. 문구는 `clap-card-view.ts` 의 상수 하나다.
+ */
+export function buildClapUrl(origin: string, now: Date = new Date()): string {
+  return `${origin}${PUBLIC_CLAP_PATH}?${SHARE_BUST_PARAM}=${formatShareBust(now)}`;
+}
+
 /**
  * ═════════════════════════════════════════════════════════════════════════════
  * `t` — **만드는 자리와 검사하는 자리를 한 파일에 둔다**
@@ -284,8 +471,10 @@ export function sanitizeShareBust(
  *
  * ★ 둘을 구분해 알려 주면 공격자가 "서명은 맞는데 만료됐다"를 신호로 쓸 수 있고, 무엇보다
  *   호출부가 둘을 다른 화면으로 가르고 싶어진다. 사용자가 할 일은 어느 쪽이든 같다 —
- *   **`!숙제` 를 다시 친다.** 그래서 라우트는 둘 다 404 로 접는다.
+ *   **`!숙제`(`!일정`) 를 다시 친다.** 그래서 라우트는 둘 다 404 로 접는다.
  * ★ 길이부터 본다. 틀린 길이는 HMAC 을 계산할 가치도 없다.
+ * ★ 모르는 scope 바이트도 `null` 이다 — 서명은 맞지만 이 배포가 모르는 값이면(되돌린 배포
+ *   위에서 새 링크를 연 경우) 엉뚱한 화면으로 떨어뜨리는 대신 닫는다.
  */
 export function verifyShareToken(
   token: string,
@@ -307,12 +496,11 @@ export function verifyShareToken(
   const expiresAt = new Date(body.readUInt32BE(UID_BYTES) * 1000);
   if (expiresAt.getTime() <= now.getTime()) return null;
 
-  const scope = SCOPE_BY_CODE.get(body.readUInt8(UID_BYTES + EXP_BYTES));
-  if (scope === undefined) return null;
+  const target = decodeScope(body.readUInt8(UID_BYTES + EXP_BYTES), expiresAt);
+  if (target === null) return null;
 
-  return {
-    userId: bytesToUuid(body.subarray(0, UID_BYTES)),
-    scope,
-    expiresAt,
-  };
+  const userId = bytesToUuid(body.subarray(0, UID_BYTES));
+  return target.kind === "homework"
+    ? { kind: "homework", scope: target.scope, userId, expiresAt }
+    : { kind: "schedule", range: target.range, userId, expiresAt };
 }

@@ -2,24 +2,63 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
+import { cache } from "react";
 
 import { PAGE_SHELL_CLASS } from "@/components/layout";
-import { fetchRemainingBosses } from "@/features/bot/server/bot-repo";
+import { EmptyState, ErrorState } from "@/components/ui";
+import {
+  fetchCrystalSummary,
+  fetchMyRuns,
+  fetchRemainingBosses,
+  type MyRun,
+  type RemainingSummary,
+} from "@/features/bot/server/bot-repo";
 import { ShareCharacterList } from "@/features/share/components/share-character-list";
+import { ShareClap } from "@/features/share/components/share-clap";
+import { ShareScheduleList } from "@/features/share/components/share-schedule-list";
+import {
+  homeworkClapView,
+  scheduleClapView,
+  type ClapCardView,
+} from "@/features/share/server/clap-card-view";
 import { buildHomeworkCardViewFromRemaining } from "@/features/share/server/homework-card-view";
 import { publicOriginFrom } from "@/features/share/server/og-assets";
+import {
+  buildScheduleCardView,
+  schedulePeriodNote,
+  scheduleTitle,
+} from "@/features/share/server/schedule-card-view";
 import {
   sanitizeShareBust,
   SHARE_BUST_PARAM,
   verifyShareToken,
+  type HomeworkShareClaim,
+  type ScheduleShareClaim,
+  type ShareClaim,
 } from "@/features/share/server/share-token";
 import { getAdminDb } from "@/lib/supabase/admin-db";
 import { formatKstShort } from "@/components/domain/kst-format";
 
 /**
  * ═════════════════════════════════════════════════════════════════════════════
- * `/s/<토큰>` — `!숙제` 가 방에 던지는 **착지 화면**
+ * `/s/<토큰>` — `!숙제` 와 `!일정` 이 방에 던지는 **착지 화면**
  * ═════════════════════════════════════════════════════════════════════════════
+ *
+ * ★ **화면이 둘이다**(2026-12-28, 발주 지시 *"!일정도 !숙제 처럼 카드형식으로 공유하게
+ *   바꿔줘"*). 토큰의 scope 바이트가 가른다(`share-token.ts` 머리말 표) — `claim.kind` 가
+ *   `"homework"` 면 아래 머리말이 설명하는 숙제 화면, `"schedule"` 이면 `ScheduleSharePage`
+ *   (이 파일 아래)다. 두 갈래는 **한 함수에서 `kind` 로 먼저 갈라** 일정 토큰이 숙제 조회로
+ *   새는 일을 컴파일이 막는다(`claim.scope` 는 숙제 갈래에만 있다).
+ *   일정 화면의 규칙은 숙제 화면과 같다 — 그림은 미리보기, 이 화면은 **전부**
+ *   (`share-schedule-list.tsx`), 위조·만료는 `notFound()`, 세션은 읽지 않는다, 넥슨 출처
+ *   표기는 **여기 남긴다**(아래 ⚠️⚠️ — 일정 그림도 2026-12-28 에 표기를 뺐다: *"출처는
+ *   필요없어 어차피 내 웹에서 보는건데"*).
+ * ★ **남은 것이 0 이면 박수 화면이다**(2026-12-28, 발주 *"!숙제 그냥 다 끝냈다고 하지말고 박수
+ *   사진 보내주는거 어떰 ㅋㅋ"*). 숙제(주간 · 월간)는 남은 보스 0, 일정은 `allCleared` 일 때
+ *   목록 대신 `ShareClap` 을 그리고, og 제목도 `숙제 끝` · `검마 끝` · `일정 끝` 이 된다. 판정은
+ *   그림(`card.png`)과 같은 조회 · 같은 조건이라 카드와 화면이 다른 말을 하지 않는다.
+ *   그래서 메타데이터가 **처음으로 조회를 한다** — 본문과 같은 요청에서 두 번 돌지 않게
+ *   `loadShare`(React `cache`)로 묶었다.
  *
  * 두 손님을 받는다.
  * 1. **카톡 크롤러** — `generateMetadata` 가 심은 `og:image`(= `./card.png?t=…`)만 읽고 간다.
@@ -68,6 +107,8 @@ import { formatKstShort } from "@/components/domain/kst-format";
  *    2026-10-07 발주 지시로 카드 그림에서 지웠기 때문에(`card.png/route.tsx` 머리말
  *    *"없앤 것 1"*), §1.1 의 의무가 **여기 한 곳**에 걸려 있다. 아래 `<footer>` 의 그 줄을
  *    지우면 의무가 통째로 사라진다 — **지우지 말 것.**
+ *    일정 화면(`ScheduleSharePage`)의 `<footer>` 에도 같은 줄이 있다. 일정 그림도 표기를
+ *    싣지 않으므로(2026-12-28) 그쪽 줄도 같은 이유로 **지우지 말 것.**
  *
  * `force-dynamic` 인 이유: 토큰마다 내용이 다르고 만료가 시각에 달려 있다. 정적으로
  * 구워지면 빌드 시점의 숫자가 영원히 박힌다.
@@ -100,6 +141,90 @@ import { formatKstShort } from "@/components/domain/kst-format";
  */
 export const dynamic = "force-dynamic";
 
+/** 토큰을 풀고 그 링크가 담은 것을 한 번 읽은 결과. */
+type LoadedShare =
+  | {
+      readonly kind: "homework";
+      readonly claim: HomeworkShareClaim;
+      readonly now: Date;
+      readonly remaining: RemainingSummary;
+    }
+  | {
+      readonly kind: "schedule";
+      readonly claim: ScheduleShareClaim;
+      readonly now: Date;
+      /** 조회 실패면 `null` — 화면은 오류 상태를 그린다(빈 목록으로 접지 않는다). */
+      readonly runs: readonly MyRun[] | null;
+    };
+
+/**
+ * 토큰 검증 + 조회 **한 번**. `generateMetadata` 와 본문이 같은 요청에서 함께 부른다.
+ *
+ * ★ React `cache` 로 묶는다 — 박수 판정 때문에 메타데이터가 조회를 하게 되면서(머리말 ★),
+ *   묶지 않으면 같은 질의가 한 요청에 두 번 돈다. `fetch` 가 아니라 Supabase 클라이언트라 Next 의
+ *   자동 메모이제이션이 닿지 않는다(Next 16 `generate-metadata.md` *"React cache can be used if
+ *   fetch is unavailable"*). 열쇠는 토큰 문자열 하나다 — 객체를 넘기면 참조가 달라 적중하지 않는다.
+ * ★ `now` 도 여기서 한 번 정해 함께 돌려준다. 메타데이터와 본문이 서로 다른 순간으로 만료·임박을
+ *   판정하면 둘이 다른 말을 할 수 있다.
+ * ⚠️ 숙제 조회의 실패는 **던진다**(예전 본문과 같다 — 오류 경계로 간다). 일정 조회는 예전처럼
+ *    `null` 로 접어 화면 안에 오류 상태를 그린다.
+ */
+const loadShare = cache(async (token: string): Promise<LoadedShare | null> => {
+  const now = new Date();
+  const claim = verifyShareToken(token, now);
+  if (claim === null) return null;
+
+  if (claim.kind === "schedule") {
+    const runs = await fetchMyRuns(getAdminDb(), claim.userId, claim.range, {
+      throwOnError: true,
+    }).catch((error: unknown) => {
+      console.error(
+        "[s/page] 일정 조회 실패:",
+        error instanceof Error ? `${error.name}: ${error.message}` : error,
+      );
+      return null;
+    });
+    return { kind: "schedule", claim, now, runs };
+  }
+
+  /*
+    자르지 않은 **전부**를 받는다(아래 ★ 역할 분담). 그림(`card.png`)이 부르는 것과 **같은
+    함수 · 같은 인자**라 두 화면이 다른 숫자를 말할 수 없다.
+  */
+  const remaining = await fetchRemainingBosses(getAdminDb(), claim.userId, {
+    scope: claim.scope,
+  });
+  return { kind: "homework", claim, now, remaining };
+});
+
+/** 박수 화면이면 그 모형, 아니면 `null`. 수익 요약은 본문에서만 읽는다(메타데이터는 숫자를 안 쓴다). */
+function clapOf(
+  loaded: LoadedShare,
+  summary: Parameters<typeof homeworkClapView>[1],
+): ClapCardView | null {
+  if (loaded.kind === "homework") {
+    return loaded.remaining.items.length === 0
+      ? homeworkClapView(loaded.claim.scope, summary)
+      : null;
+  }
+  if (loaded.runs === null) return null;
+  const view = buildScheduleCardView(loaded.runs, loaded.claim.range, loaded.now);
+  return view.allCleared ? scheduleClapView(view) : null;
+}
+
+/** 바닥의 만료 한 줄. 범위마다 닫히는 순간의 이름이 다르다(`share-token.ts` 머리말 표). */
+function expiryNoteOf(claim: ShareClaim): string {
+  const reason =
+    claim.kind === "homework"
+      ? claim.scope === "monthly"
+        ? "월간 초기화"
+        : "주간 초기화"
+      : claim.range.kind === "day"
+        ? "그날이 끝날 때"
+        : "주간 초기화";
+  return `이 링크는 ${formatKstShort(claim.expiresAt)} (${reason})에 만료됩니다.`;
+}
+
 interface PageProps {
   readonly params: Promise<{ readonly token: string }>;
   /**
@@ -118,15 +243,24 @@ export async function generateMetadata({
   searchParams,
 }: PageProps): Promise<Metadata> {
   const { token } = await params;
-  const claim = verifyShareToken(token, new Date());
+  /*
+    ⚠️ 조회가 실패해도 **메타데이터는 죽지 않는다** — 박수 판정 없이 예전 카드(`숙제` · `일정`)로
+       떨어진다. 실패는 본문이 같은 `loadShare` 를 다시 받아 그린다(숙제는 오류 경계, 일정은 오류 상태).
+  */
+  const loaded = await loadShare(token).catch(() => undefined);
+  const now = loaded?.now ?? new Date();
+  const claim =
+    loaded === undefined ? verifyShareToken(token, now) : (loaded?.claim ?? null);
 
   /*
     토큰이 죽었으면 **미리보기를 만들지 않는다.** 이미지 주소를 심어 두면 크롤러가
     404 를 받으러 한 번 더 오고, 방에는 깨진 카드가 뜬다. 아무 카드도 없는 편이 낫다.
+    제목이 `숙제 공유` 였다가 `공유 링크` 가 된 이유: 2026-12-28 부터 이 주소가 `!일정` 도
+    받는데, 죽은 토큰은 어느 쪽이었는지 알려 주지 않는다(위조·만료를 구분하지 않는 것과 같은 이유).
   */
   if (claim === null) {
     return {
-      title: "숙제 공유",
+      title: "공유 링크",
       description: null,
       robots: { index: false, follow: false },
     };
@@ -143,6 +277,31 @@ export async function generateMetadata({
   */
   const bust = sanitizeShareBust((await searchParams)[SHARE_BUST_PARAM]);
   const imageUrl = `${origin}/s/${token}/card.png?${SHARE_BUST_PARAM}=${bust}`;
+
+  /*
+    ★ **박수 카드면 og 제목이 `숙제 끝` · `검마 끝` · `일정 끝` 이다**(2026-12-28). 친 명령의 낱말 +
+      `끝` — 아래 `숙제` · `일정` 제목과 같은 규칙이다. 설명은 그림이 말하지 않는 것(`남은 주간
+      보스 없음`)만 적고, 수익 숫자는 되풀이하지 않는다(아래 ⚠️). 그래서 요약 없이 판정만 한다.
+  */
+  const clap = loaded === undefined || loaded === null ? null : clapOf(loaded, null);
+  if (clap !== null) {
+    return {
+      title: clap.title,
+      description: clap.description,
+      robots: { index: false, follow: false },
+      openGraph: {
+        type: "website",
+        title: clap.ogTitle,
+        description: clap.description,
+        images: [{ url: imageUrl, width: 1200, height: 630, alt: clap.title }],
+      },
+      twitter: {
+        card: "summary_large_image",
+        description: clap.description,
+        images: [imageUrl],
+      },
+    };
+  }
 
   /*
     ───────────────────────────────────────────────────────────────────────────
@@ -172,7 +331,38 @@ export async function generateMetadata({
       `남은 주간 보스 | M_Schedule`(루트 템플릿). 페이지 **본문은 한 줄도 건드리지 않았다.**
     ★ `alt` 는 남긴다. 그림을 못 읽는 독자에게 유일한 설명이고, 카드에는 렌더되지 않는다.
   */
+  /*
+    ★ **일정 링크** — 숙제와 같은 방식이다(og 제목은 친 명령의 낱말 `일정`, 설명은 그림이 말하지
+      않는 것, 탭 제목은 들어온 사람이 읽을 이름). 숫자는 되풀이하지 않는다(위 ⚠️). 범위 라벨은
+      **보는 시각 기준**이다(`scheduleTitle` — 어제 받은 `내일` 링크는 오늘 `오늘 일정`).
+  */
+  if (claim.kind === "schedule") {
+    const title = scheduleTitle(claim.range, now);
+    const description = `${title} · 캐릭터별 보스`;
+    return {
+      title,
+      description,
+      robots: { index: false, follow: false },
+      openGraph: {
+        type: "website",
+        title: "일정",
+        description,
+        images: [{ url: imageUrl, width: 1200, height: 630, alt: title }],
+      },
+      twitter: {
+        card: "summary_large_image",
+        description,
+        images: [imageUrl],
+      },
+    };
+  }
+
   const scopeTitle = claim.scope === "monthly" ? "남은 월간 보스" : "남은 주간 보스";
+  /*
+    ★ 월간 링크의 og 제목은 `검마` 다 — 친 명령의 낱말이라는 규칙(아래 ★) 그대로다. 월간 링크는
+      남은 것이 0 일 때만 발급되므로(박수) 이 갈래는 그 뒤에 계획이 새로 붙은 드문 경우뿐이다.
+  */
+  const ogTitle = claim.scope === "monthly" ? "검마" : "숙제";
   /** 그림이 말하지 않는 것 하나 — **무엇이 남은 숫자인지**. 금액·건수는 적지 않는다. */
   const description = `${scopeTitle} · 캐릭터별 결정석`;
 
@@ -182,7 +372,7 @@ export async function generateMetadata({
     robots: { index: false, follow: false },
     openGraph: {
       type: "website",
-      title: "숙제",
+      title: ogTitle,
       description,
       images: [{ url: imageUrl, width: 1200, height: 630, alt: scopeTitle }],
     },
@@ -196,18 +386,38 @@ export async function generateMetadata({
 
 export default async function SharePage({ params }: PageProps) {
   const { token } = await params;
-  const now = new Date();
 
-  const claim = verifyShareToken(token, now);
-  if (claim === null) notFound();
+  const loaded = await loadShare(token);
+  if (loaded === null) notFound();
+  if (loaded.kind === "schedule") {
+    return <ScheduleSharePage claim={loaded.claim} now={loaded.now} runs={loaded.runs} />;
+  }
+
+  const { claim, now, remaining } = loaded;
 
   /*
-    자르지 않은 **전부**를 받아 그대로 묶는다(위 ★ 역할 분담). 그림(`card.png`)이 부르는
-    것과 **같은 함수 · 같은 인자**라 두 화면이 다른 숫자를 말할 수 없다.
+    ★ 남은 보스 0 → **박수 화면**(머리말 ★). 요약 줄의 숫자는 그림과 같은 조립기
+      (`fetchCrystalSummary` — `!결정석` 과 같다)에서 오고, 실패하면 요약 없이 박수만 그린다.
   */
-  const remaining = await fetchRemainingBosses(getAdminDb(), claim.userId, {
-    scope: claim.scope,
-  });
+  if (remaining.items.length === 0) {
+    const summary = await fetchCrystalSummary(claim.userId, now).catch(
+      (error: unknown) => {
+        console.error(
+          "[s/page] 박수 화면 수익 조회 실패:",
+          error instanceof Error ? `${error.name}: ${error.message}` : error,
+        );
+        return null;
+      },
+    );
+    return (
+      <ShareClap
+        view={homeworkClapView(claim.scope, summary)}
+        expiryNote={expiryNoteOf(claim)}
+        linkLabel="← M_Schedule 열기"
+      />
+    );
+  }
+
   const view = buildHomeworkCardViewFromRemaining(remaining, claim.scope, now);
 
   return (
@@ -219,9 +429,7 @@ export default async function SharePage({ params }: PageProps) {
       </header>
 
       <section className="flex flex-col gap-4 rounded-lg border border-border bg-surface p-5">
-        <p className="font-headline text-display text-primary">
-          {view.emptyLabel ?? view.summary}
-        </p>
+        <p className="font-headline text-display text-primary">{view.summary}</p>
         {/*
           ★ **꼬리말(`view.notes`)을 그리던 자리다 — 지웠다**(2026-10-08).
             그 문구들(`…외 N건` · `2억 이하 결정석 N건`)은 **평문의 자르기를 설명하는 말**인데
@@ -231,22 +439,15 @@ export default async function SharePage({ params }: PageProps) {
         */}
       </section>
 
-      {view.rows.length === 0 ? (
-        /*
-          빈 상태다. **오류가 아니다** — 다 돌았거나, 남은 것이 전부 금액 문턱 아래거나,
-          계획이 아직 없다. 셋 중 어느 것인지는 위 요약 줄과 꼬리말이 이미 말한다.
-        */
-        <p className="rounded-lg border border-border bg-surface p-5 text-body-sm text-ink-muted">
-          남은 보스가 없습니다.
-        </p>
-      ) : (
-        <ShareCharacterList rows={view.rows} />
-      )}
+      {/*
+        ★ 빈 상태(`남은 보스가 없습니다.`)를 그리던 자리다 — 2026-12-28 에 지웠다. 남은 것이 0 이면
+          위에서 박수 화면으로 갔으므로 여기 오는 목록은 언제나 한 줄 이상이다. 금액 문턱 아래만
+          남은 경우도 이 화면은 문턱을 쓰지 않으므로 그 보스들이 그대로 그려진다.
+      */}
+      <ShareCharacterList rows={view.rows} />
 
       <footer className="flex flex-col gap-2 border-t border-border pt-6">
-        <p className="text-body-sm text-ink-muted">
-          이 링크는 {formatKstShort(claim.expiresAt)} (주간 초기화)에 만료됩니다.
-        </p>
+        <p className="text-body-sm text-ink-muted">{expiryNoteOf(claim)}</p>
         <p className="text-body-sm text-ink-muted">
           Data based on NEXON Open API
         </p>
@@ -255,6 +456,125 @@ export default async function SharePage({ params }: PageProps) {
           className="text-body-sm text-primary underline-offset-2 hover:underline"
         >
           ← M_Schedule 열기
+        </Link>
+      </footer>
+    </main>
+  );
+}
+
+/**
+ * `!일정` 링크의 착지 화면 — 남은 일정 **전부**, 클리어 요약, 이미 깬 캐릭터 경고.
+ *
+ * ★ 다 돌았으면(`allCleared`) 박수 화면이다(`ShareClap`, 2026-12-28) — 그림과 같은 조건이다.
+ * ★ 데이터는 그림(`card.png`)과 **같은 함수 · 같은 인자**다: `fetchMyRuns(…, claim.range)` →
+ *   `buildScheduleCardView`. 무엇이 "남은 일정"인지는 그 안의 `partitionMyRuns` 하나가 정하므로
+ *   봇 · 그림 · 이 화면이 다른 숫자를 말할 수 없다. 범위는 **토큰이 실은 절대 범위**이고 쿼리
+ *   (`t`)는 내용에 닿지 않는다.
+ * ★ 세 상태(§0.3):
+ *   - 로딩 — 서버 렌더라 화면이 반쯤 그려진 순간이 없다(숙제 화면과 같다). `loading.tsx` 를 두면
+ *     og 태그가 스트리밍 뒤로 밀려 크롤러가 놓칠 수 있어 두지 않았다.
+ *   - 빈 상태 — 남은 일정이 없을 때. **오류가 아니다** — "다 돌았다"와 "잡힌 게 없다"를 다른
+ *     문구로 말한다(`emptyMessage` · `emptyDetail`, 봇 평문과 같은 글자).
+ *   - 오류 — 조회 실패. 빈 목록으로 접으면 "잡힌 일정이 없어요"를 자신 있게 말하게 되므로
+ *     `throwOnError` 로 받아 따로 그린다. 다시 시도 버튼은 없다(서버 컴포넌트) — 새로고침이 그 일이다.
+ *   - 위조·만료는 위 `SharePage` 가 이미 `notFound()` 로 끝냈다.
+ */
+function ScheduleSharePage({
+  claim,
+  now,
+  runs,
+}: {
+  readonly claim: ScheduleShareClaim;
+  readonly now: Date;
+  /** `loadShare` 가 읽은 것. 조회 실패면 `null`. */
+  readonly runs: readonly MyRun[] | null;
+}) {
+  const title = scheduleTitle(claim.range, now);
+  const view = runs === null ? null : buildScheduleCardView(runs, claim.range, now);
+
+  if (view?.allCleared === true) {
+    return (
+      <ShareClap
+        view={scheduleClapView(view)}
+        expiryNote={expiryNoteOf(claim)}
+        linkLabel="← 웹 일정표 열기"
+      />
+    );
+  }
+
+  return (
+    <main className={PAGE_SHELL_CLASS}>
+      <header className="flex flex-col gap-1">
+        <p className="text-overline uppercase text-primary">공유 링크</p>
+        <h1 className="font-headline text-subhead text-ink">{title}</h1>
+        {/* 범위에서만 나오는 값이라 조회가 실패해도 선다 — 어느 기간의 링크였는지는 말해 준다. */}
+        <p className="text-body-sm text-ink-muted tabular-nums">
+          {schedulePeriodNote(claim.range)}
+        </p>
+      </header>
+
+      {view === null ? (
+        <ErrorState
+          title="일정을 불러오지 못했습니다"
+          description="잠시 뒤 이 화면을 새로고침해 주세요."
+        />
+      ) : (
+        <>
+          {/*
+            요약 상자는 **말할 것이 있을 때만** 선다. 잡힌 일정이 아예 없으면 둘 다 비어 빈 테두리만
+            남는다 — 그 경우의 말은 아래 빈 상태가 한다.
+          */}
+          {view.groups.length === 0 && view.clearedSummary === null ? null : (
+            <section className="flex flex-col gap-2 rounded-lg border border-border bg-surface p-5">
+              {view.groups.length > 0 ? (
+                <p className="font-headline text-headline text-primary tabular-nums">
+                  {view.headCountLabel} · {view.headBossLabel}
+                </p>
+              ) : null}
+              {view.clearedSummary === null ? null : (
+                <p className="text-body-sm text-ink-muted tabular-nums">{view.clearedSummary}</p>
+              )}
+            </section>
+          )}
+
+          {view.warning === null ? null : (
+            /*
+              §4: 주황은 **면과 아이콘**만 진다. 문장은 ink — 주황 본문은 어느 테마에서도 AA 가
+              안 나온다. 왼쪽 굵은 보더가 경고의 색 신호다(그림의 경고 띠와 같은 모양).
+            */
+            <div
+              role="note"
+              className="flex flex-col gap-1 rounded-lg border border-chip-soon-border border-l-4 border-l-tertiary bg-chip-soon-bg p-4"
+            >
+              <p className="text-body font-semibold text-ink tabular-nums">⚠️ {view.warning}</p>
+              {view.warningHint === null ? null : (
+                <p className="text-body-sm text-ink">{view.warningHint}</p>
+              )}
+            </div>
+          )}
+
+          {view.groups.length === 0 ? (
+            <EmptyState
+              title={view.emptyMessage ?? "남은 일정이 없습니다."}
+              description={view.emptyDetail ?? undefined}
+            />
+          ) : (
+            <ShareScheduleList groups={view.groups} soonLabel={view.soonLabel} />
+          )}
+        </>
+      )}
+
+      <footer className="flex flex-col gap-2 border-t border-border pt-6">
+        <p className="text-body-sm text-ink-muted">{expiryNoteOf(claim)}</p>
+        {/* ⚠️⚠️ 머리말 — 일정 그림에는 이 표기가 없다. 지우지 말 것. */}
+        <p className="text-body-sm text-ink-muted">
+          Data based on NEXON Open API
+        </p>
+        <Link
+          href="/"
+          className="text-body-sm text-primary underline-offset-2 hover:underline"
+        >
+          ← 웹 일정표 열기
         </Link>
       </footer>
     </main>

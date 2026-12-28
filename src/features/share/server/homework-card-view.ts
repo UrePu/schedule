@@ -189,8 +189,12 @@ export interface HomeworkCardView {
   readonly notes: readonly string[];
   /** **전부**. 그림은 앞에서 `IMAGE_CHARACTER_ROWS` 개만 쓰고, 페이지는 다 그린다. */
   readonly rows: readonly HomeworkCardViewRow[];
-  /** 남은 것이 하나도 없을 때 띄울 한마디. */
-  readonly emptyLabel: string | null;
+  /*
+    ★ `emptyLabel`(`남은 보스 없음`)이 여기 있었다 — 2026-12-28 에 지웠다. 남은 것이 0 이면
+      그림(`card.png`)과 착지 화면(`/s/<토큰>`)이 이 모형을 아예 그리지 않고 **박수 카드**로 간다
+      (`clap-card-view.ts`, 발주 *"박수 사진 보내주는거 어떰"*). 읽는 곳이 없는 필드는 "언젠가
+      뜬다"는 착각만 남긴다.
+  */
 }
 
 /*
@@ -323,7 +327,6 @@ export function buildHomeworkCardViewFromRemaining(
     */
     notes: [],
     rows,
-    emptyLabel: totalCount === 0 ? "남은 보스 없음" : null,
   };
 }
 
@@ -349,7 +352,6 @@ export function homeworkCardSubsetText(view: HomeworkCardView): string {
     view.headCountLabel,
     view.headMesoLabel,
     view.headDurationLabel,
-    view.emptyLabel ?? "",
     ...view.notes,
     ...view.rows.flatMap((row) => [
       row.characterName,

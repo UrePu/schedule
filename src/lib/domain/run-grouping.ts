@@ -128,8 +128,8 @@ export interface GroupableRun {
    * 한 파티가 보스 조합을 여러 개 들고 돌 수 있게 되면서(`party_bundles`), 파티로
    * 끊으면 **다른 조합이 한 블록으로 합쳐진다.** 발주자가 든 바로 그 예 —
    * *"익스+흉성을 두 번 연속, 캐릭터만 다르게"* — 가 깨지는 자리다: 네 런이 한 묶음이
-   * 되고 헤더는 캐릭터 하나만 적는다(`groupRuns` 는 묶음 안에서 캐릭터별로 접으므로
-   * 두 줄이 되긴 하지만, 시간표 블록은 `characterNames` 를 한 칸에 몰아 그린다).
+   * 되고 헤더는 캐릭터 하나만 적는다(옛 봇 평문의 `groupRuns` 는 묶음 안에서 캐릭터별로
+   * 접어 두 줄이 되긴 했지만, 시간표 블록은 `characterNames` 를 한 칸에 몰아 그린다).
    *
    * `null` 은 **"어느 묶음인지 모른다"** 다 — 묶음이 지워진 과거 런(`bundle_id` 가
    * `on delete set null`)이 그렇다. 그때는 **파티로 떨어진다**(아래 `sameBundle`).
@@ -328,27 +328,21 @@ export function groupBossesByRoster(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 캐릭터별로 접은 묶음 — `!일정` 과 대시보드가 **같은 함수**를 본다
+// 줄로 접은 묶음 — `RunGroup` · `groupRunsByRoster`
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// ★ 이 함수는 원래 `features/bot/server/bot-repo.ts` 에 있었다. 대시보드에 "가장 가까운
+// ★ 이 자리의 규칙은 원래 `features/bot/server/bot-repo.ts` 에 있었다. 대시보드에 "가장 가까운
 //   파티 보스 일정" 카드가 생기면서(발주자 2026-08-19: *"일정 자체를 알려달라는거지 아까
 //   !일정 처럼. 그래야 대시보드에서도 아 보스 언제네 바로 볼수있잖아"*) 같은 모양이 두 곳에
 //   필요해졌고, 봇 서버 모듈은 클라이언트 컴포넌트가 import 할 수 없다(`AdminDb` 를 끌고
 //   온다). 규칙을 베껴 쓰면 두 화면이 언젠가 다른 묶음을 그린다 — 그래서 순수 로직인 이곳으로
-//   옮겼다. 봇은 이제 여기서 가져다 쓴다.
-
-/** 캐릭터별로 접기 위해 필요한 최소 정보. */
-export interface CharacterRun extends GroupableRun {
-  /** `boss_difficulties.short_name` — `익세` · `하대` · `하카` · `노유`. */
-  readonly shortName: string;
-  /** 이 런에 데려가는 캐릭터. 지정도 파티 기본값도 없으면 `null`. */
-  readonly characterName: string | null;
-  /** 방+주차에 매인 파티 번호. 방에 안 묶인 파티는 `null` 이며 **정상**이다. */
-  readonly partyNo: number | null;
-  /** 파티 이름. 헤더가 실제로 적는 값이다 — 번호는 방 안에서 대개 `1파티` 하나뿐이다. */
-  readonly partyName: string;
-}
+//   옮겼다.
+// ★ **캐릭터별로 접던 `groupRuns` 와 그 입력 `CharacterRun` 은 2026-12-28 에 지웠다.** 마지막
+//   호출처였던 `!일정` 평문 묶음 목록이 공유 그림 링크로 바뀌었기 때문이다(`commands.ts`
+//   `handleSchedule` 머리말). 그림과 착지 화면은 아이콘 열쇠까지 실어야 해서 문자열 줄 대신
+//   구조로 접는다(`share/server/schedule-card-view.ts` `foldByCharacter` — 접기 규칙은 같다:
+//   이름이 없으면 `캐릭터 미정`, 처음 나온 순서). 묶음 경계는 여전히 이 파일의
+//   `groupConsecutiveRuns` 하나다.
 
 /** 한 묶음. `21:40 ~ 22:40` 헤더 하나에 캐릭터별 줄이 달린다. */
 export interface RunGroup {
@@ -363,19 +357,10 @@ export interface RunGroup {
 }
 
 /**
- * 시간순 런을 묶고, 묶음 안에서 **캐릭터별로 한 줄**로 접는다.
- *
- * ★ 같은 묶음에서 한 캐릭터가 보스 넷을 돈다면 `익세 하대 하카 노유 : 무르겨르` 한 줄이다.
- *   보스마다 캐릭터 이름을 되풀이하면 실제로 다른 부분(보스)이 묻힌다 — 발주자가 이 모양을
- *   직접 그려 보냈다.
- * ★ `reference` 규칙은 `formatRunGroupRange` 와 같다: 주 단위 목록이면 `null` 을 넘겨
- *   날짜를 항상 적는다.
- */
-/**
- * `groupRuns` 의 **명단판**. 묶음 안에서 **명단이 같은 보스끼리** 한 줄로 접는다.
+ * 옛 `groupRuns`(캐릭터별로 접던 것, 2026-12-28 삭제 — 위 구획 머리말)의 **명단판**. 묶음 안에서 **명단이 같은 보스끼리** 한 줄로 접는다.
  *
  * 두 함수의 차이는 한 줄의 오른쪽에 무엇이 오는가뿐이다.
- *   · `groupRuns`         → `익세 카칼 : 더저`              — **내가 어느 캐릭터로 가는가**
+ *   · `groupRuns`(삭제)   → `익세 카칼 : 더저`              — **내가 어느 캐릭터로 가는가**
  *   · `groupRunsByRoster` → `익세 카칼 : 더저, 죠린(쌍욱)`  — **누가 가는가**
  *
  * 대시보드의 '가장 가까운 보스' 카드가 이쪽을 쓴다(2026-08-20 발주 지시: *"여기엔 파티원
@@ -392,7 +377,7 @@ export function groupRunsByRoster(
 ): readonly RunGroup[] {
   return groupConsecutiveRuns(runs).map((group) => ({
     partyNo: group.find((run) => run.partyNo !== null)?.partyNo ?? null,
-    // 한 묶음은 한 파티의 것이므로 아무 줄에서 집어도 같다(`groupRuns` 와 같은 근거).
+    // 한 묶음은 한 파티의 것이므로(`sameBundle`) 아무 줄에서 집어도 같다.
     partyName: group[0]?.partyName ?? "",
     range: formatRunGroupRange(group, reference),
     startAt: group[0]?.scheduledAt ?? null,
@@ -402,39 +387,12 @@ export function groupRunsByRoster(
   }));
 }
 
-/** `groupRunsByRoster` 의 입력. `CharacterRun` 과 달리 **명단**을 들고 온다. */
+/** `groupRunsByRoster` 의 입력. 캐릭터 하나가 아니라 **명단**을 들고 온다. */
 export interface RosterGroupRun extends GroupableRun {
   readonly shortName: string;
   /** `run_participant_names` 가 만든 명단. 이름을 접지 않는다. */
   readonly roster: string;
   readonly partyNo: number | null;
-  /** 파티 이름. 알림 헤더가 쓴다(`CharacterRun.partyName` 과 같은 이유). */
+  /** 파티 이름. 묶음 헤더가 실제로 적는 값이다 — 번호는 대개 `1파티` 하나뿐이다. */
   readonly partyName: string;
-}
-
-export function groupRuns(
-  runs: readonly CharacterRun[],
-  reference: Date | null,
-): readonly RunGroup[] {
-  return groupConsecutiveRuns(runs).map((group) => {
-    // 캐릭터가 처음 나온 순서를 유지한다(Map 이 삽입 순서를 지킨다).
-    const byCharacter = new Map<string, string[]>();
-    for (const run of group) {
-      const key = run.characterName ?? "캐릭터 미정";
-      const bosses = byCharacter.get(key) ?? [];
-      bosses.push(run.shortName);
-      byCharacter.set(key, bosses);
-    }
-
-    return {
-      partyNo: group.find((run) => run.partyNo !== null)?.partyNo ?? null,
-      // 한 묶음은 한 파티의 것이므로(`sameBundle`) 아무 줄에서 집어도 같다.
-      partyName: group[0]?.partyName ?? "",
-      range: formatRunGroupRange(group, reference),
-      startAt: group[0]?.scheduledAt ?? null,
-      lines: [...byCharacter].map(
-        ([character, bosses]) => `${bosses.join(" ")} : ${character}`,
-      ),
-    };
-  });
 }

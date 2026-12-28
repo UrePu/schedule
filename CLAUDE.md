@@ -324,6 +324,8 @@ OpenAPI spec and live HTTP probes. Treat as settled fact.
   own** in a chat room — which is also the place it was most visible, so this is a real reduction,
   not a technicality. Recorded here rather than argued again: anyone who wants it back should know
   it was removed knowingly, and that putting it back costs roughly one icon row of height.
+  **The `!일정` share card and the clap cards (2026-12-28) carry the same exception** (owner:
+  *"출처는 필요없어 어차피 내 웹에서 보는건데"*). Their landing pages keep the attribution, exactly as above.
 
 ### 1.1.1 Screens are grouped 현황 / 관리 — there is no dashboard
 

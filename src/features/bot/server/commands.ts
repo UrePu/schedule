@@ -94,7 +94,13 @@ import { randomInt } from "node:crypto";
 
 import type { AdminDb } from "@/lib/supabase/admin-db";
 import { kstWeekdayKo } from "@/components/domain/kst-format";
-import { buildShareUrl } from "@/features/share/server/share-token";
+import { buildClapUrl, buildShareUrl } from "@/features/share/server/share-token";
+import {
+  ALREADY_CLEARED_HINT,
+  alreadyClearedScheduleSummary,
+  clearedScheduleSummary,
+  scheduleScopeLabel,
+} from "@/features/share/server/schedule-card-view";
 import {
   computeDropSplit,
   computeWeightedDropSplit,
@@ -141,18 +147,18 @@ import {
   fetchPlanPotentialAt,
   fetchScheduledCrystalPricePatch,
   fetchMyRuns,
+  partitionMyRuns,
+  resolveRunRange,
   fetchRemainingBosses,
   resolveMyCharacter,
   type CharacterLookupMiss,
   type RemainingBoss,
   type RemainingBossScope,
   type RemainingSummary,
-  type MyRun,
   type PatchCycle,
   type PlanPotentialAt,
   type ScheduledPricePatch,
   weekAnchor,
-  groupRuns,
   findDropTargetRun,
   findMyLatestDrop,
   findPartyRunConflict,
@@ -160,7 +166,6 @@ import {
   loadBotAccount,
   recordDrop,
   type BotAccount,
-  type RunGroup,
 } from "./bot-repo";
 import {
   buildHomeworkCard,
@@ -293,9 +298,6 @@ function abandonedOutcome(
   if (!context.replyAbandoned()) return null;
   return { reply: null, tag: `${tag}:${UNEXECUTED_RESULT}`, userId };
 }
-
-/** 24시간 이내 = 임박. 평문에는 색이 없으므로 `⏰` 로 표시한다(빨강은 실패·취소 전용). */
-const SOON_MS = 24 * 60 * 60 * 1000;
 
 /**
  * 환산 스펙 페이지(`!환산`)의 기본 주소. **여기 한 곳에만 적는다** — 주소가 바뀌면
@@ -1107,6 +1109,38 @@ async function handleUnlink(
 // !일정
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * `!일정` · `!ㅇㅈ` (+ `오늘|내일|모레` · 요일 · `다음주`).
+ *
+ * ═════════════════════════════════════════════════════════════════════════════
+ * ★ **남은 일정이 있으면 목록이 아니라 그림 링크 한 줄로 답한다** (2026-12-28)
+ * ═════════════════════════════════════════════════════════════════════════════
+ * 발주 지시: *"!일정도 !숙제 처럼 카드형식으로 공유하게 바꿔줘"*.
+ *
+ * `!숙제` 가 2026-10-07 에 간 길을 그대로 간다(`handleRemaining` 의 ★ 블록이 근거의 원본이다).
+ *   - **주소 한 줄만** 보낸다. 카카오는 URL 만 든 메시지에서 미리보기 카드를 가장 확실히 띄우고,
+ *     텍스트가 섞이면 생략하는 경우가 있다(`handleScouter` 머리말의 실기 확인). 카드가 곧 답장이다.
+ *   - **답장 시점에 그림을 굽지 않는다.** 여기서는 토큰만 서명하고(HMAC 한 번), 그림은 카톡
+ *     크롤러가 주소를 열 때 `app/s/[token]/card.png` 가 굽는다.
+ *   - 범위는 **지금 절대 값으로 고정**해 토큰에 싣는다(`resolveRunRange` → `buildShareUrl`).
+ *     그래서 `!일정 내일` 을 23:59 에 쳐도 크롤러가 00:01 에 긁은 그림이 하루 밀리지 않는다.
+ *   - 도배 방지와 카드가 부딪히는 문제는 `!숙제` 처럼 **주소 쪽에서** 풀린다 — `buildShareUrl`
+ *     이 `?t=HHmmss` 를 붙인다.
+ *
+ * ★ **다 돌았음(`일정:완료`)도 링크다 — 그림이 박수 카드다**(2026-12-28, 발주 *"!숙제 그냥 다
+ *   끝냈다고 하지말고 박수 사진 보내주는거 어떰 ㅋㅋ"*). 같은 일정 토큰을 보내고, 그림 라우트가 여는
+ *   순간 `allCleared` 면 `<범위> 일정 끝!` + `클리어한 일정 N개 - 보스 M개` 를 그린다
+ *   (`clap-card-view.ts`). 새 토큰 범위는 없다.
+ * ★ **글로 답하는 갈래는 그대로다** — 미연결 · 범위불명 · 잡힌 일정 없음(`일정:빈`) · 남은 것은
+ *   없고 이미 깬 캐릭터로 잡힌 일정만 있음(`일정:이미깬캐릭터`). 앞의 것은 그림이 보여 줄 것이
+ *   없고(돈 것도 남은 것도 없다), 뒤의 것은 **박수가 아니라 할 일**(캐릭터 바꾸기 · 빠지기)이라
+ *   글이 더 빠르다.
+ * ★ 무엇이 "남은 일정"인지는 `partitionMyRuns`(bot-repo) 하나가 정하고, 그림과 착지 화면도 같은
+ *   함수를 쓴다 — 여기서 링크를 보냈는데 그림이 "남은 일정 없음"을 그리는 일이 없게.
+ * ⚠️ 지운 것: 평문 묶음 목록(`groupHeader` · `clipList` 15줄 예산 · 목록 위 경고 배치). 그 모양은
+ *    이제 그림(`schedule-card-image.tsx`)과 착지 화면이 그린다. 범위 라벨·클리어 요약·임박 기준은
+ *    세 화면이 함께 쓰도록 `share/server/schedule-card-view.ts` 로 옮겼다(문구는 그대로).
+ */
 async function handleSchedule(
   context: CommandContext,
   parsed: ParsedCommand,
@@ -1133,199 +1167,112 @@ async function handleSchedule(
   }
 
   /*
-    ★ **날짜를 언제나 적는다** — 주 단위 목록에서 `21:40` 만으로는 어느 날인지 알 수 없다.
-      하루가 이미 제목에 있는 `!일정 오늘` / `!일정 내일` 만 시각으로 접는다.
+    ★ 범위를 **지금 한 번** 절대 값으로 고정한다(`resolveRunRange`). 조회도 링크 토큰도 이 값을
+      쓴다 — 그림은 나중에 크롤러가 긁을 때 그려지므로, 여기서 고정하지 않으면 `내일` 이 그때
+      다시 해석된다. 수요일의 `!일정 내일`(목요일 = 다음 주차)이 다음 주차를 조회하는 것도 이
+      함수가 `weekAnchor` 로 날짜의 주차를 보기 때문이다(2026-12-28 고침).
   */
-  const reference = scope.kind === "week" ? null : context.now;
-
-  const all = await fetchMyRuns(context.db, account.userId, scope, context.now);
+  const range = resolveRunRange(scope, context.now);
+  const all = await fetchMyRuns(context.db, account.userId, range);
   /*
     ★ **이미 잡은 런은 뺀다** (발주 지시 2026-08-21: *"클리어된것도 보여줄필욘 없지"*).
       §1.1.1 이 못박은 원칙과 같다 — *"할 일 목록이지 트로피 진열장이 아니다."*
-      카톡 평문에서는 더 그렇다. 줄마다 폭을 먹는데 다 잡은 줄은 읽는 사람이 할 일이 없다.
-    ★ 거르는 것은 **여기**다. 조회는 표시만 하고 판단을 하지 않는다 — 전부 잡은 경우와
-      애초에 일정이 없는 경우를 아래에서 다른 문구로 갈라야 하기 때문이다.
+    ★ **이미 깬 캐릭터로 잡힌 일정은 "남은 일정" 도 "클리어" 도 아니다.** 일정은 살아 있고 파티는
+      그 사람을 기다리는데 그 캐릭터로는 깰 수 없다. 목록에서는 빼되 무엇을 해야 하는지 따로 말한다.
+    ★ 세 갈래의 기준은 `partitionMyRuns` **하나**다 — 그림·착지 화면도 같은 함수를 쓴다.
+      조회는 표시만 하고 판단을 하지 않는다: 전부 잡은 경우와 애초에 일정이 없는 경우를 아래에서
+      다른 문구로 갈라야 하기 때문이다.
   */
-  const runs = all.filter((run) => !run.cleared && !run.clearedElsewhere);
-  const clearedRuns = all.filter((run) => run.cleared);
+  const { remaining, cleared, alreadyCleared } = partitionMyRuns(all);
+
   /*
-    ★ **이미 깬 캐릭터로 잡힌 일정은 "남은 일정" 도 "클리어" 도 아니다.** 일정은 살아 있고 파티는 그
-      사람을 기다리는데 그 캐릭터로는 깰 수 없다. 목록에서는 빼되(다시 돌 수 있는 것처럼 보이면 안
-      된다) 무엇을 해야 하는지 따로 말한다. 없으면 빈 배열이라 답장이 한 글자도 달라지지 않는다.
-    ★ 어느 일정인지는 웹 시간표가 주황 표식으로 보여 준다. 평문에 다 적으면 목록을 하나 더 그리는
-      셈이 되고, 고치는 곳도 어차피 거기다.
+    ★ 남은 일정이 한 개라도 있으면 **주소 한 줄**이 답장의 전부다(이 함수 머리말).
+      경고(이미 깬 캐릭터)와 클리어 요약은 그림의 경고 띠와 착지 화면이 말한다.
   */
-  const alreadyClearedRuns = all.filter(
-    (run) => !run.cleared && run.clearedElsewhere,
-  );
-  const alreadyClearedLines =
-    alreadyClearedRuns.length === 0
-      ? []
-      : [
-          `⚠️ 이미 깬 캐릭터로 잡힌 일정 ${String(groupRuns(alreadyClearedRuns, reference).length)}개 - 보스 ${String(alreadyClearedRuns.length)}개`,
-          "웹 일정표에서 캐릭터를 바꾸거나 빠져 주세요.",
-        ];
+  if (remaining.length > 0) {
+    return {
+      reply: lines(
+        buildShareUrl(
+          context.siteOrigin,
+          account.userId,
+          { kind: "schedule", range },
+          context.now,
+        ),
+      ),
+      tag: "일정",
+      userId: account.userId,
+    };
+  }
+
   /*
     제목의 리셋 시각도 **보고 있는 주차**를 따라가야 한다. `!일정 다음주` 인데 이번 주
-    목요일이 적혀 있으면 이미 지난 경계를 가리키게 된다.
+    목요일이 적혀 있으면 이미 지난 경계를 가리키게 된다. 수요일의 `!일정 내일` 도 같다 —
+    `weekAnchor` 가 그 날짜를 기준으로 삼으므로 다음 주 목요일이 적힌다.
   */
-  const title = `📅 ${scopeLabel(scope)} 일정 (${resetLabel(weekAnchor(scope, context.now))})`;
+  const title = `📅 ${scheduleScopeLabel(scope)} 일정 (${resetLabel(weekAnchor(scope, context.now))})`;
+  const clearedLines =
+    cleared.length === 0 ? [] : [clearedScheduleSummary(cleared)];
 
   /*
     ★ 남은 목록은 비었지만 할 일은 남았다. "남은 일정이 없습니다" 라고 하면 그 사람은 안 나오고,
       파티는 기다린다.
+    ★ 어느 일정인지는 웹 시간표가 주황 표식으로 보여 준다. 평문에 다 적으면 목록을 하나 더 그리는
+      셈이 되고, 고치는 곳도 어차피 거기다.
   */
-  if (runs.length === 0 && alreadyClearedRuns.length > 0) {
+  if (alreadyCleared.length > 0) {
     return {
       reply: lines(
         title,
         DIVIDER,
-        ...alreadyClearedLines,
-        ...(clearedRuns.length === 0
-          ? []
-          : [clearedSummary(clearedRuns, reference)]),
+        `⚠️ ${alreadyClearedScheduleSummary(alreadyCleared)}`,
+        ALREADY_CLEARED_HINT,
+        ...clearedLines,
       ),
       tag: "일정:이미깬캐릭터",
       userId: account.userId,
     };
   }
 
-  if (runs.length === 0) {
-    /*
-      **"다 돌았다"와 "잡힌 게 없다"는 다른 사실이다.** 둘을 같은 문구로 접으면, 방금
-      보스를 다 돈 사람이 "일정이 사라졌다"고 읽는다.
-    */
-    return clearedRuns.length > 0
-      ? {
-          reply: lines(
-            title,
-            DIVIDER,
-            "남은 일정이 없습니다.",
-            clearedSummary(clearedRuns, reference),
+  /*
+    **"다 돌았다"와 "잡힌 게 없다"는 다른 사실이다.** 둘을 같은 문구로 접으면, 방금
+    보스를 다 돈 사람이 "일정이 사라졌다"고 읽는다.
+    ★ "다 돌았다"는 2026-12-28 부터 **박수 카드 링크**다(이 함수 머리말). 그림이 클리어 요약을
+      함께 그리므로 평문의 `남은 일정이 없습니다.` + 요약 두 줄이 그대로 그림으로 옮겨 갔다.
+  */
+  return cleared.length > 0
+    ? {
+        reply: lines(
+          buildShareUrl(
+            context.siteOrigin,
+            account.userId,
+            { kind: "schedule", range },
+            context.now,
           ),
-          tag: "일정:완료",
-          userId: account.userId,
-        }
-      : {
-          reply: lines(
-            title,
-            DIVIDER,
-            "잡힌 일정이 없어요.",
-            "웹에서 참가 등록을 하면 여기에 보입니다.",
-          ),
-          tag: "일정:빈",
-          userId: account.userId,
-        };
-  }
-
-  /*
-    발주자가 그려 준 모양 그대로다.
-
-      ⏰ 8/19(수) 21:40 ~ 22:40 · 1파티
-      ···············
-      익세 하대 하카 : 무르겨르
-      노유 : 더저
-      ───────────────
-
-    한 캐릭터가 연달아 도는 보스를 **한 줄로** 접는 것이 요점이다 — 보스마다 캐릭터
-    이름을 되풀이하면 실제로 다른 부분(보스)이 묻힌다.
-  */
-  const rendered = groupRuns(runs, reference).flatMap((group, index) => [
-    // 묶음 사이는 빈 줄 하나로 가른다. 헤더 아래 점선은 뺐다 — 글꼴에 따라 따옴표처럼
-    // 보이고(발주 지적 2026-08-19), 빈 줄만으로도 묶음 경계는 충분히 읽힌다.
-    ...(index === 0 ? [] : [""]),
-    groupHeader(group, context.now),
-    ...group.lines,
-  ]);
-
-  /*
-    숨긴 게 있으면 **한 줄로 밝힌다.** 안 적으면 목록이 짧아진 이유를 알 수 없어
-    "왜 안 보이지"가 된다 — 숨기는 것 자체보다 말없이 숨기는 것이 문제다.
-  */
-  const footer =
-    clearedRuns.length === 0 ? [] : [clearedSummary(clearedRuns, reference)];
-
-  /*
-    ★ 경고는 **목록 위**다. 답장 예산(`toPlaintext` — 20줄 · 350자)이 넘치면 뒤에서부터 잘리는데, 원래
-      목록만으로도 20줄을 꽉 채운다(15줄 + 제목 · 구분선 · `…외` · 구분선 · 요약). 꼬리에 두면 이 줄이
-      먼저 잘려 정작 할 일을 못 듣는다(실측). 목록은 그만큼 줄여 요약 줄까지 살린다.
-    ⚠️ 경고가 없으면 위 두 값이 그대로라 답장은 예전과 한 글자도 다르지 않다.
-  */
-  const warning =
-    alreadyClearedLines.length === 0 ? [] : [...alreadyClearedLines, ""];
-  const listLimit = alreadyClearedLines.length === 0 ? 15 : 12;
-
-  return {
-    reply: lines(
-      title,
-      DIVIDER,
-      ...warning,
-      ...clipList(rendered, listLimit),
-      DIVIDER,
-      ...footer,
-    ),
-    tag: "일정",
-    userId: account.userId,
-  };
+        ),
+        tag: "일정:완료",
+        userId: account.userId,
+      }
+    : {
+        reply: lines(
+          title,
+          DIVIDER,
+          "잡힌 일정이 없어요.",
+          "웹에서 참가 등록을 하면 여기에 보입니다.",
+        ),
+        tag: "일정:빈",
+        userId: account.userId,
+      };
 }
 
-/**
- * `⏰ 21:00 ~ 22:00 · 익검팟` — 시각·파티는 묶음마다 **한 번만** 적는다.
- *
- * ⚠️ 예전에는 **번호**(`1파티`)를 적었다. 그런데 번호는 방+주차 안에서만 유일해서 파티가
- *    하나뿐인 방에서는 모든 줄이 `1파티` 로 똑같이 찍혔다 — 발주 지적(2026-08-21):
- *    *"파티명을 알려주는게 나아보임 1파티 1파티 이렇게 나오는데"*. 번호는
- *    `!파티연결 <번호>` 처럼 **사람이 치는 입력**에 쓰이는 값이고, 읽는 사람에게 어느
- *    파티인지 알려 주는 것은 이름이다. 번호가 필요하면 `!파티` 가 목록으로 준다.
- */
-function groupHeader(group: RunGroup, now: Date): string {
-  const party = group.partyName === "" ? "" : ` · ${group.partyName}`;
-
-  // 임박 표시는 시각이 있을 때만. 평문에는 색이 없으므로 `⏰` 가 그 역할을 한다.
-  const soon =
-    group.startAt !== null &&
-    group.startAt.getTime() - now.getTime() <= SOON_MS &&
-    group.startAt.getTime() >= now.getTime();
-
-  return `${soon ? "⏰ " : "· "}${group.range}${party}`;
-}
-
-/**
- * `클리어한 일정 3개 - 보스 7개` — 숨긴 것을 **두 단위로** 센다.
- *
- * 발주 지시(2026-08-22): *"잡은 7건 숨김 보다 / 클리어한 일정2개 - 보스 7개 / 이렇게 해라"*.
- *
- * 두 숫자가 필요한 이유: 이 앱에서 **"일정"과 "보스"는 다른 단위**다. 이어 도는 보스 셋은
- * 한 번 모이는 **하나의 약속**이고(그래서 목록도 한 묶음으로 접는다), 결정석 12칸을
- * 소모하는 것은 **보스 하나하나**다. `7건` 처럼 한 숫자만 적으면 그 둘 중 어느 쪽인지
- * 알 수 없다.
- *
- * ★ 묶음 수는 **목록을 그리는 것과 같은 함수**(`groupRuns`)로 센다. 따로 세면 화면에
- *   보이던 묶음 수와 요약의 숫자가 갈라진다.
- */
-function clearedSummary(
-  cleared: readonly MyRun[],
-  reference: Date | null,
-): string {
-  const groups = groupRuns(cleared, reference).length;
-  return `클리어한 일정 ${String(groups)}개 - 보스 ${String(cleared.length)}개`;
-}
-
-function scopeLabel(scope: ReturnType<typeof parseDayScope>): string {
-  if (scope === null) return "이번 주";
-  switch (scope.kind) {
-    case "day":
-      // 표를 두 벌 관리하지 않는다 — 말과 오프셋의 대응은 파서가 갖는다.
-      return ["오늘", "내일", "모레"][scope.dayOffset] ?? `${String(scope.dayOffset)}일 뒤`;
-    case "weekday":
-      return `${formatIsoWeekdayKo(scope.isoWeekday)}요일`;
-    default:
-      // 오프셋이 늘어나도 문구가 따라오게 계산으로 낸다 — 표를 두 벌 관리하지 않는다.
-      if (scope.weekOffset === 0) return "이번 주";
-      if (scope.weekOffset === 1) return "다음 주";
-      return `${String(scope.weekOffset)}주 뒤`;
-  }
-}
+/*
+  ★ **`groupHeader` · `clearedSummary` · `scopeLabel` · `SOON_MS` 가 여기 있었다**(2026-12-28 까지).
+    - `groupHeader`(`⏰ 8/19(수) 21:40 ~ 22:40 · 익검팟`)는 **지웠다.** 그 헤더를 쓰던 평문 묶음
+      목록이 그림 링크로 바뀌어 부르는 곳이 없다. 같은 표기(시각 범위 · 파티 · 임박)는 이제
+      그림과 착지 화면이 `schedule-card-view.ts` 에서 낸다.
+    - 나머지 셋은 **옮겼다** — `scheduleScopeLabel` · `clearedScheduleSummary` · `SOON_MS`
+      (`share/server/schedule-card-view.ts`). 봇 제목과 그림 머리, 봇 요약과 착지 화면 요약이
+      같은 글자를 내야 해서 한 곳에 모았다. 문구는 한 글자도 바뀌지 않았다.
+*/
 
 // ─────────────────────────────────────────────────────────────────────────────
 // !드랍 / !분배 — 경매장 수수료를 두 번 내는 구조를 풀어 준다
@@ -1882,10 +1829,36 @@ async function handleRemaining(
   const title = `💎 ${card.title} (${card.resetNote})`;
   const summaryLine = homeworkSummaryLine(card);
 
+  /*
+    ★ **남은 보스 0 → 박수 카드 링크**(2026-12-28, 발주 *"!숙제 그냥 다 끝냈다고 하지말고 박수
+      사진 보내주는거 어떰 ㅋㅋ"*). `!숙제`(주간)도 `!검마`(월간)도 같은 모양이다 — 평소 링크와
+      **같은 토큰**을 보내고, 그림 라우트가 여는 순간 남은 것이 0 이면 박수를 그린다(새 범위 없음).
+      월간 토큰은 이 갈래에서 **처음** 발급되며 다음 달 1일 00:00 KST 에 닫힌다(`share-token.ts` 표).
+    ⚠️ 잃은 것: 예전 평문은 `card.notes`(`가격 미확인 N건 제외`)를 함께 말했다. 그림은 그 줄을
+       그리지 않는다. 미확인 가격은 지금 주간·월간 보스에 하나도 없어(§1.3 D4) 실제로 뜨는 일이 없다.
+  */
   if (card.totalCount === 0) {
     return {
-      reply: block(title, ["남은 보스 없음 👏", ...card.notes]),
+      reply: lines(
+        buildShareUrl(context.siteOrigin, account.userId, scope, context.now),
+      ),
       tag: `${tag}:빈`,
+      userId: account.userId,
+    };
+  }
+
+  /*
+    ★ **주간은 전부 문턱 아래여도 링크다**(2026-12-28, 발주 *"아래인 경우만 남은경우엔 그냥 하던대로
+      링크만 주면될듯? 거기엔 표시되잖아"*). 그림과 착지 화면은 금액 문턱(`HOMEWORK_MIN_MESO`)을
+      쓰지 않고 남은 것 **전부**를 그리므로(`buildHomeworkCardViewFromRemaining`), 평문 목록이 비는
+      이 경우에도 볼 것이 있다. 태그는 `숙제:문턱` 그대로 남겨 기록에서 갈래를 가른다.
+  */
+  if (card.listedCount === 0 && scope === "weekly") {
+    return {
+      reply: lines(
+        buildShareUrl(context.siteOrigin, account.userId, "weekly", context.now),
+      ),
+      tag: `${tag}:문턱`,
       userId: account.userId,
     };
   }
@@ -1894,6 +1867,8 @@ async function handleRemaining(
     /*
       전부 문턱 아래일 수 있다. 그때 목록 없이 꼬리말만 남기면 화면이 고장 난 것처럼
       보이므로 **왜 비었는지**를 말한다. "남은 게 없다"와 "갈 만한 게 없다"는 다른 말이다.
+      ★ 이제 **월간(`!검마`) 전용**이다 — 주간은 바로 위에서 링크로 갔다. 월간은 남은 것이 있으면
+        평문 목록이라는 규칙(아래 ★ 블록)을 그대로 따른다.
     */
     return {
       reply: block(title, [
@@ -1931,18 +1906,20 @@ async function handleRemaining(
         *"카드는 URL 만 든 메시지에서 가장 확실히 뜬다 — 텍스트가 섞이면 생략되는 경우가
         있다."* 앞줄이 말하는 내용은 그림이 머리에 더 크게 적는 것과 **통째로 중복**이기도
         했다. 그래서 `!환산` 과 같은 모양으로 맞췄다 — **카드가 곧 답장이다.**
-        ★ 글로 답하는 길은 **그대로 남아 있다.** 위 세 갈래(미연결 · 남은 보스 없음 ·
-          전부 문턱 아래)가 바로 그것이다. 거기서는 링크가 보여 줄 그림이 없거나 빈
-          그림이라, 주소를 던지면 사람이 눌러 보고 나서야 "볼 게 없다"를 안다. 그 셋은
-          **지금처럼 말로** 답하고, 주소는 목록이 한 줄이라도 있을 때만 나간다.
+        ★ 글로 답하던 세 갈래(미연결 · 남은 보스 없음 · 전부 문턱 아래) 가운데 **미연결만
+          남았다**(2026-12-28). 남은 보스 없음은 **박수 카드 링크**가 됐고(발주 *"박수 사진
+          보내주는거 어떰"*), 주간의 전부 문턱 아래는 **평소 링크**가 됐다 — 그림과 착지 화면은
+          문턱 없이 남은 것 전부를 그리므로 빈 그림이 아니다(*"거기엔 표시되잖아"*). 예전 근거
+          (*"주소를 던지면 눌러 보고 나서야 볼 게 없다를 안다"*)가 두 갈래 모두에서 사라졌다.
+          ⚠️ 월간의 전부 문턱 아래는 아직 글이다 — 월간은 남은 것이 있으면 평문 목록이다(아래).
         ★ 도배 방지(`differentiate()`)와 카드가 부딪히는 문제는 **주소 쪽에서** 풀었다 —
           `buildShareUrl` 이 `?t=HHmmss` 를 붙인다. 근거는 그 함수 머리말에 있다. 도배 방지
           표지가 보이지 않게 된 2026-12-02 뒤에도 그대로 둔다(같은 머리말).
-      ★ **`!검마`(월간)에는 아직 링크를 붙이지 않는다.** 월간은 사실상 검은 마법사 하나라
+      ★ **`!검마`(월간)는 남은 것이 있으면 평문 목록이다.** 월간은 사실상 검은 마법사 하나라
         목록이 한두 줄로 끝나고, 거기에 그림 한 장을 띄우는 것은 평문보다 **더** 번거롭다
-        (링크를 눌러야 한 줄을 읽는다). 붙일 자리는 열어 두었다 — `ShareScope` 에
-        `monthly` 바이트가 이미 있고 `buildHomeworkCard(scope)` 가 월간을 그대로 받으므로,
-        필요해지면 아래 `scope === "weekly"` 조건만 넓히면 된다.
+        (링크를 눌러야 한 줄을 읽는다). 월간 링크는 **남은 것이 0 일 때만** 나간다 — 위의 박수
+        카드 갈래다(2026-12-28). 목록까지 링크로 바꾸려면 아래 `scope !== "weekly"` 조건만 걷으면
+        된다(`monthly` 토큰은 이미 발급되고 그림 라우트도 월간 목록을 그린다).
   */
   if (scope !== "weekly") {
     return {
@@ -2175,6 +2152,24 @@ async function handleRemainingForCharacter(
       ? `12칸 초과 ${String(potential.overLimitCount)}건은 최대에서 뺐어요`
       : null,
   ];
+
+  /*
+    ★ **`!숙제 <닉네임>` 의 남은 보스 0 → 데이터 없는 박수 카드**(2026-12-28, 발주 *"!숙제 그냥
+      다 끝냈다고 하지말고 박수 사진 보내주는거 어떰 ㅋㅋ"*). 주소는 `/s/clap?t=HHmmss` 이고 토큰이
+      없다(`buildClapUrl`) — 캐릭터 하나짜리 토큰 범위를 새로 만들지 않기 위해 **아무 데이터도 싣지
+      않는** 그림을 보낸다. 큰 글자는 고정(`이번 주 숙제 끝!`)이고 캐릭터 이름도 적지 않는다.
+    ⚠️ 잃은 것: 평문이 덧붙이던 `가격 미확인 N건은 세지 않았어요.`. 지금 주간 보스에 미확인 가격이
+       하나도 없어(§1.3 D4) 실제로 뜨는 일이 없다.
+    ★ `!검마 <닉네임>` 은 **글 그대로**다. 공개 카드의 글자는 주간(`이번 주 숙제 끝!`)이라 월간에
+      맞지 않고, 월간 공개 카드를 따로 두는 것은 이번 지시 범위 밖이다.
+  */
+  if (remaining.items.length === 0 && scope === "weekly") {
+    return {
+      reply: lines(buildClapUrl(context.siteOrigin, context.now)),
+      tag: `${tag}:캐릭빈`,
+      userId: account.userId,
+    };
+  }
 
   if (remaining.items.length === 0) {
     /*
