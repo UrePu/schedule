@@ -22,7 +22,17 @@ import "server-only";
  */
 
 import { loadLatestSnapshotsByUser } from "@/features/boss-plans/server/boss-plan-repo";
-import { fetchCrystalIncomeSummary } from "@/features/dashboard/server/dashboard-repo";
+import {
+  fetchCrystalIncomeSummary,
+  fetchWeeklyIncome,
+} from "@/features/dashboard/server/dashboard-repo";
+import { monthKeyOfWeek } from "@/features/income/lib/week-range";
+import {
+  fetchMonthlyCrystalIncome,
+  monthlyCycleTally,
+  weeklyCycleTally,
+} from "@/features/income/server/crystal-summary";
+import type { CrystalCycleTally } from "@/features/income/types";
 import { loadRunIdsClearedElsewhere } from "@/features/schedule/server/run-cycle-clears";
 import {
   resolveChoreStatus,
@@ -481,6 +491,40 @@ export function partitionMyRuns(runs: readonly MyRun[]): MyRunPartition {
  */
 export async function fetchCrystalSummary(userId: string, now: Date) {
   return fetchCrystalIncomeSummary(userId, getWeekKey(now));
+}
+
+/**
+ * **박수 카드의 요약 줄**(`주간 N건 · X억` · `월간 N건 · X억`)이 읽는 한 칸 — 2026-12-28.
+ *
+ * ★ **왜 `fetchCrystalSummary` 를 부르지 않나.** 박수가 쓰는 것은 그 요약의 `weekly` 또는 `monthly`
+ *   한 칸(건수 · 금액)뿐인데, 전체 요약은 체크리스트 · 캐릭터별 12칸 · 최대치까지 다섯 조회를 돌리고
+ *   그중 체크리스트가 데워진 상태에서도 1.25초를 쓴다(로컬 실측, 전체 1.4~2.4초). 그 시간이 카톡
+ *   미리보기의 헤더 대기(약 4~5초) 안에서 `card.png` 를 늦췄다. 여기서는 **그 칸이 나오는 조회
+ *   하나만** 돌린다 — 주간은 `fetchWeeklyIncome`(0.2~0.6초), 월간은 `fetchMonthlyCrystalIncome`
+ *   (0.1초).
+ * ★ **숫자는 `!결정석` · 웹 카드와 같다**(아래 ⚠️ 한 갈래만 예외). 같은 조회 · 같은 인자(`getWeekKey(now)` ·
+ *   `monthKeyOfWeek(그 주)`)이고, 행 → 칸 매핑도 카드 조립(`buildCrystalIncomeSummary`)과 **같은
+ *   함수**(`weeklyCycleTally` · `monthlyCycleTally`)다.
+ * ⚠️ 하나 다른 것: 전체 요약은 "이번 주 수익 행도 없고 계획 최대치도 없으면" 요약 자체를 `null` 로
+ *    접는다(카드의 빈 상태). 주간은 그때 칸이 어차피 0 건이라 박수 줄이 똑같이 사라지지만, 월간은
+ *    "계획이 하나도 없는데 이번 달 검마를 이미 잡았고 이번 주 수익은 아직 없는" 경우에 여기서는
+ *    `월간 1건 · …` 이 나가고 `!결정석` 은 `아직 이번 주 기록이 없어요` 라고 한다. 박수가 말하는
+ *    것은 이번 **달**의 사실이라 맞는 쪽은 이쪽이고, 계획이 0 개인 사람에게만 생기는 갈래다.
+ * ⚠️ 실패는 **던진다** — 부르는 쪽(`/s/<토큰>` · `card.png`)이 `null` 로 받아 요약 줄 없이 박수만
+ *    그린다(예전 `fetchCrystalSummary` 와 같은 규칙).
+ */
+export async function fetchClapTally(
+  userId: string,
+  scope: "weekly" | "monthly",
+  now: Date,
+): Promise<CrystalCycleTally> {
+  const weekKey = getWeekKey(now);
+  if (scope === "monthly") {
+    return monthlyCycleTally(
+      await fetchMonthlyCrystalIncome(userId, monthKeyOfWeek(weekKey)),
+    );
+  }
+  return weeklyCycleTally(await fetchWeeklyIncome(userId, weekKey));
 }
 
 /**

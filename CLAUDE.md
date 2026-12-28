@@ -736,7 +736,12 @@ replies with whatever string we return.
   It goes at the start because a reply that ends in a URL (`!환산` is the URL alone, `!웹` ends with
   one) would swallow a trailing U+200B into the link. When the previous reply's log row is not
   finalized yet, its digest is stale, so the mark count is time-based instead (`2 + KST second % 29`)
-  and can never equal the 0- or 1-mark forms. ⚠️ Whether the filter ignores U+200B has not been measured on the phone: if `!결정석`
+  and can never equal the 0- or 1-mark forms. **Exception (2026-12-28): a reply that is exactly one of our share
+  links (`/s/<token>?t=HHmmss` · `/s/clap?t=HHmmss`) gets no time-based marks** — its `t` changes every second,
+  and a card that failed to preview carried 2 marks, so the doubt is removed cheaply (the
+  previous-reply-known 1-mark rule still applies). The accepted cost: the same link sent twice **in the same
+  second** (one person typing `!숙제` twice, or two people getting `/s/clap`) is byte-identical and the second
+  can be swallowed by the duplicate filter — what is lost is the very card that was just posted. ⚠️ Whether the filter ignores U+200B has not been measured on the phone: if `!결정석`
   typed twice in a row loses the second reply, this defense is void. Clock times that *are* content
   (`!일정` run times, reset labels, the share card's `?t=HHmmss` cache-buster) stay.
 - Commands are `!`-prefixed (e.g. `!일정`, `!등록 카룡 21시`, `!결정석`, `!클리어`, `!도움말`).

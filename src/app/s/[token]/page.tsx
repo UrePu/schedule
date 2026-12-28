@@ -7,7 +7,7 @@ import { cache } from "react";
 import { PAGE_SHELL_CLASS } from "@/components/layout";
 import { EmptyState, ErrorState } from "@/components/ui";
 import {
-  fetchCrystalSummary,
+  fetchClapTally,
   fetchMyRuns,
   fetchRemainingBosses,
   type MyRun,
@@ -23,6 +23,11 @@ import {
 } from "@/features/share/server/clap-card-view";
 import { buildHomeworkCardViewFromRemaining } from "@/features/share/server/homework-card-view";
 import { publicOriginFrom } from "@/features/share/server/og-assets";
+import {
+  isLinkPreviewBot,
+  PREVIEW_METADATA_DEADLINE_MS,
+  settleWithinDeadline,
+} from "@/features/share/server/preview-bot";
 import {
   buildScheduleCardView,
   schedulePeriodNote,
@@ -63,6 +68,9 @@ import { formatKstShort } from "@/components/domain/kst-format";
  * 두 손님을 받는다.
  * 1. **카톡 크롤러** — `generateMetadata` 가 심은 `og:image`(= `./card.png?t=…`)만 읽고 간다.
  *    세션이 없으므로 이 경로는 로그인 없이 열려야 한다(§0.3 마지막 항목과 같은 요구).
+ *    ★ **2026-12-28 부터 이 손님은 빠른 길을 탄다** — 본문은 DB 를 기다리지 않는 최소 HTML
+ *      (`PreviewBotSharePage`)이고, 메타데이터의 조회는 1.2초 상한과 경주한다. 조회가 늦던 몇 초 때문에
+ *      카카오가 헤더를 기다리다 포기해 카드가 통째로 사라졌다(`features/share/server/preview-bot.ts`).
  * 2. **그림을 눌러 들어온 사람** — 미리보기만 있고 눌렀더니 깨지는 화면이면 안 된다.
  *
  * ─────────────────────────────────────────────────────────────────────────────
@@ -197,19 +205,28 @@ const loadShare = cache(async (token: string): Promise<LoadedShare | null> => {
   return { kind: "homework", claim, now, remaining };
 });
 
-/** 박수 화면이면 그 모형, 아니면 `null`. 수익 요약은 본문에서만 읽는다(메타데이터는 숫자를 안 쓴다). */
+/** 박수 화면이면 그 모형, 아니면 `null`. 수익 칸은 본문에서만 읽는다(메타데이터는 숫자를 안 쓴다). */
 function clapOf(
   loaded: LoadedShare,
-  summary: Parameters<typeof homeworkClapView>[1],
+  tally: Parameters<typeof homeworkClapView>[1],
 ): ClapCardView | null {
   if (loaded.kind === "homework") {
     return loaded.remaining.items.length === 0
-      ? homeworkClapView(loaded.claim.scope, summary)
+      ? homeworkClapView(loaded.claim.scope, tally)
       : null;
   }
   if (loaded.runs === null) return null;
   const view = buildScheduleCardView(loaded.runs, loaded.claim.range, loaded.now);
   return view.allCleared ? scheduleClapView(view) : null;
+}
+
+/**
+ * 박수가 아닐 때의 제목 — 숙제는 `남은 주간 보스` · `남은 월간 보스`, 일정은 `scheduleTitle`
+ * (보는 시각 기준). 토큰만으로 정해지므로 DB 를 기다리지 않는 미리보기 봇 본문도 같은 글자를 쓴다.
+ */
+function shareTitleOf(claim: ShareClaim, now: Date): string {
+  if (claim.kind === "schedule") return scheduleTitle(claim.range, now);
+  return claim.scope === "monthly" ? "남은 월간 보스" : "남은 주간 보스";
 }
 
 /** 바닥의 만료 한 줄. 범위마다 닫히는 순간의 이름이 다르다(`share-token.ts` 머리말 표). */
@@ -247,7 +264,20 @@ export async function generateMetadata({
     ⚠️ 조회가 실패해도 **메타데이터는 죽지 않는다** — 박수 판정 없이 예전 카드(`숙제` · `일정`)로
        떨어진다. 실패는 본문이 같은 `loadShare` 를 다시 받아 그린다(숙제는 오류 경계, 일정은 오류 상태).
   */
-  const loaded = await loadShare(token).catch(() => undefined);
+  const loading = loadShare(token).catch(() => undefined);
+  /*
+    ★ **미리보기 봇이면 조회를 상한과 경주시킨다**(2026-12-28 — `features/share/server/preview-bot.ts`
+      머리말). 봇에게는 이 함수가 끝나야 `<head>` 가 나가는데, 조회가 늦으면 카카오가 헤더를 기다리다
+      포기해 카드가 **통째로** 사라졌다. 상한을 넘기면 "조회 실패"와 같은 갈래(`undefined`)로 떨어진다 —
+      박수 판정 없는 일반 카드다. 그림은 자기 조회로 박수를 따로 그리므로 카드의 그림은 그대로다.
+    ★ 진 쪽 조회는 끊지 않는다(끊을 수단도 없다). 위 `.catch` 로 이미 접혀 있어, 늦게 실패해도 처리되지
+      않은 거절로 남지 않는다 — 봇 경로의 본문은 이 프라미스를 다시 받지 않으므로 그 `.catch` 가 유일한
+      받는 곳이다.
+    ★ 사람(브라우저)은 예전 그대로 끝까지 기다린다.
+  */
+  const loaded = isLinkPreviewBot((await headers()).get("user-agent"))
+    ? await settleWithinDeadline(loading, PREVIEW_METADATA_DEADLINE_MS)
+    : await loading;
   const now = loaded?.now ?? new Date();
   const claim =
     loaded === undefined ? verifyShareToken(token, now) : (loaded?.claim ?? null);
@@ -337,7 +367,7 @@ export async function generateMetadata({
       **보는 시각 기준**이다(`scheduleTitle` — 어제 받은 `내일` 링크는 오늘 `오늘 일정`).
   */
   if (claim.kind === "schedule") {
-    const title = scheduleTitle(claim.range, now);
+    const title = shareTitleOf(claim, now);
     const description = `${title} · 캐릭터별 보스`;
     return {
       title,
@@ -357,7 +387,7 @@ export async function generateMetadata({
     };
   }
 
-  const scopeTitle = claim.scope === "monthly" ? "남은 월간 보스" : "남은 주간 보스";
+  const scopeTitle = shareTitleOf(claim, now);
   /*
     ★ 월간 링크의 og 제목은 `검마` 다 — 친 명령의 낱말이라는 규칙(아래 ★) 그대로다. 월간 링크는
       남은 것이 0 일 때만 발급되므로(박수) 이 갈래는 그 뒤에 계획이 새로 붙은 드문 경우뿐이다.
@@ -387,6 +417,19 @@ export async function generateMetadata({
 export default async function SharePage({ params }: PageProps) {
   const { token } = await params;
 
+  /*
+    ★ **미리보기 봇에게는 DB 를 기다리지 않는 최소 본문**(2026-12-28 — `preview-bot.ts` 머리말).
+      봇이 읽는 것은 `<head>` 의 og 태그뿐인데, 본문이 조회를 기다리면 그만큼 첫 바이트가 늦어 카카오가
+      헤더를 기다리다 포기했다. 토큰 검증은 그대로 한다(HMAC 한 번 — DB 없음) — 죽은 토큰은 지금처럼 404 다.
+    ⚠️ 사람(브라우저)은 아래 예전 경로를 그대로 탄다. 이 갈래는 UA 가 미리보기 봇일 때만이다.
+  */
+  if (isLinkPreviewBot((await headers()).get("user-agent"))) {
+    const now = new Date();
+    const claim = verifyShareToken(token, now);
+    if (claim === null) notFound();
+    return <PreviewBotSharePage claim={claim} now={now} />;
+  }
+
   const loaded = await loadShare(token);
   if (loaded === null) notFound();
   if (loaded.kind === "schedule") {
@@ -396,11 +439,14 @@ export default async function SharePage({ params }: PageProps) {
   const { claim, now, remaining } = loaded;
 
   /*
-    ★ 남은 보스 0 → **박수 화면**(머리말 ★). 요약 줄의 숫자는 그림과 같은 조립기
-      (`fetchCrystalSummary` — `!결정석` 과 같다)에서 오고, 실패하면 요약 없이 박수만 그린다.
+    ★ 남은 보스 0 → **박수 화면**(머리말 ★). 요약 줄의 숫자는 그림과 같은 조회(`fetchClapTally` —
+      `!결정석` 과 같은 조회 · 같은 매핑 — ⚠️ 월간 한 갈래만 예외, `fetchClapTally` 머리말)에서
+      오고, 실패하면 요약 없이 박수만 그린다.
+    ★ 전체 요약(`fetchCrystalSummary`)을 부르지 않는다(2026-12-28) — 박수는 그 한 칸만 쓴다
+      (`fetchClapTally` 머리말).
   */
   if (remaining.items.length === 0) {
-    const summary = await fetchCrystalSummary(claim.userId, now).catch(
+    const tally = await fetchClapTally(claim.userId, claim.scope, now).catch(
       (error: unknown) => {
         console.error(
           "[s/page] 박수 화면 수익 조회 실패:",
@@ -411,7 +457,7 @@ export default async function SharePage({ params }: PageProps) {
     );
     return (
       <ShareClap
-        view={homeworkClapView(claim.scope, summary)}
+        view={homeworkClapView(claim.scope, tally)}
         expiryNote={expiryNoteOf(claim)}
         linkLabel="← M_Schedule 열기"
       />
@@ -451,6 +497,38 @@ export default async function SharePage({ params }: PageProps) {
         <p className="text-body-sm text-ink-muted">
           Data based on NEXON Open API
         </p>
+        <Link
+          href="/"
+          className="text-body-sm text-primary underline-offset-2 hover:underline"
+        >
+          ← M_Schedule 열기
+        </Link>
+      </footer>
+    </main>
+  );
+}
+
+/**
+ * **링크 미리보기 봇**에게만 주는 본문(2026-12-28 — `features/share/server/preview-bot.ts` 머리말).
+ *
+ * ★ DB 를 **전혀** 기다리지 않는다 — 토큰만으로 정해지는 제목 한 줄, 앱 열기 링크, 넥슨 출처 표기뿐이다.
+ *   봇은 `<head>` 의 og 태그만 읽고 가므로 본문이 짧다고 잃는 것이 없고, 본문이 조회를 기다리던 몇
+ *   초가 그대로 카카오의 헤더 대기를 넘겼다.
+ * ★ 넥슨 출처 표기(§1.1)는 여기에도 둔다 — 이 응답도 우리 화면이고, 같은 줄이 사람 화면에 있다.
+ * ⚠️ 사람은 이 본문을 보지 않는다(UA 가 미리보기 봇일 때만). 화면을 고칠 때 여기를 기준으로 삼지 말 것.
+ */
+function PreviewBotSharePage({
+  claim,
+  now,
+}: {
+  readonly claim: ShareClaim;
+  readonly now: Date;
+}) {
+  return (
+    <main className={PAGE_SHELL_CLASS}>
+      <h1 className="font-headline text-subhead text-ink">{shareTitleOf(claim, now)}</h1>
+      <footer className="flex flex-col gap-2 border-t border-border pt-6">
+        <p className="text-body-sm text-ink-muted">Data based on NEXON Open API</p>
         <Link
           href="/"
           className="text-body-sm text-primary underline-offset-2 hover:underline"

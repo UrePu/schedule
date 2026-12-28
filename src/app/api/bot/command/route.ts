@@ -32,6 +32,10 @@ import {
   withInvisibleMarks,
   type ReplyBudget,
 } from "@/features/bot/lib/plaintext";
+import {
+  sharePreviewTargets,
+  warmSharePreview,
+} from "@/features/share/server/preview-bot";
 import { getAdminDb, type AdminDb } from "@/lib/supabase/admin-db";
 import { DEFAULT_BOT_PLATFORM, type BotCommandResponse } from "@/features/bot/types";
 
@@ -335,6 +339,7 @@ async function handleSignedCommand(
                "왜 어떤 때만 `…외 N건` 이 사라지지?" 로 보였다.
           */
           long ? LONG_REPLY_BUDGET : DEFAULT_REPLY_BUDGET,
+          siteOrigin,
         );
 
   return { logId: claim.logId, result, statusCode, userId, reply: finalReply, extra };
@@ -397,16 +402,23 @@ function keepAlive(work: Promise<unknown>): void {
  * `INVISIBLE_MARK`).
  *
  * ★ **직전 답장을 알면** `differentiate` — 같을 때만 표지 1개, 그래서 0개 · 1개로 번갈아 나간다.
- * ★ **모르면** 같은지 보지 않고 **언제나** 표지 2~30개(`marksWhenPreviousUnknown`). 모르는 경우:
+ * ★ **모르면** 같은지 보지 않고 **언제나** 표지 2~30개(`marksWhenPreviousUnknown`) — 단 하나의 예외는
+ *   **공유 링크 한 줄** 답장이다(표지 0개, 2026-12-28 — 함수 안 ★). 모르는 경우:
  *   · 접수(`claimCommand`)부터 멈추거나 실패해 `claim` 이 없다(오류 답장 경로에서만 생긴다).
  *   · 앞 명령 행이 아직 마감 전이다 — 앞 명령이 멈췄거나, 로그 마감이 실패했거나, 마감이 `after()` 로
  *     넘어간 사이에 다시 쳤다. 그때 digest 는 **두 개 이상 전** 답장의 것이다.
  *   ⚠️ 정상 답장도 두 번째 경우를 만난다. 예전에는 이 분기를 오류 답장만 탔고, 그래서 `정상 → 정상(마감
  *      실패) → 정상` 이 표지 0 → 1 → 1 로 **연속 같은 문자열**을 냈다(교차 검증 재현). 2026-12-02 전의
  *      `· HH:mm` 은 분이 바뀌면 저절로 갈라져 이 틈이 드러나지 않았다.
- * ★ 0 · 1 과 2~30 이 **겹치지 않으므로** 두 분기를 오가도 같은 문자열이 연달아 나가지 않는다. 남는 충돌은
- *   모르는 분기끼리 KST 정수초 % 29 가 같은 경우와, 상한을 넘긴 앞 명령의 오류 답장이 뒤 명령보다 늦게 나가
- *   "직전"(가장 늦게 만든 행)이 뒤바뀌는 경우다(HEAD 에도 있던 틈). 둘 다 수용한다.
+ * ★ 0 · 1 과 2~30 이 **겹치지 않으므로** 두 분기를 오가도 같은 문자열이 연달아 나가지 않는다 — **공유 링크
+ *   한 줄은 예외다**(모르는 분기에서도 표지 0개라 0 · 1 쪽과 겹칠 수 있다). 남는 충돌은 셋이다:
+ *   · 모르는 분기끼리 KST 정수초 % 29 가 같은 경우.
+ *   · 상한을 넘긴 앞 명령의 오류 답장이 뒤 명령보다 늦게 나가 "직전"(가장 늦게 만든 행)이 뒤바뀌는 경우
+ *     (HEAD 에도 있던 틈).
+ *   · **같은 초에 같은 공유 링크가 두 번** 나가는 경우(2026-12-28) — 같은 사람이 같은 초에 `!숙제` 를 두 번
+ *     쳤거나(직전 모름), 같은 초에 두 사람이 `/s/clap` 을 받았다. 바이트까지 같아 뒤 답장이 중복 필터에
+ *     삼켜질 수 있는데, 삼켜지는 것은 **방금 올라간 것과 같은 카드**다.
+ *   셋 다 수용한다.
  *
  * `reply` 는 이 함수 안에서 평문 규칙을 한 번 통과한다. 결과는 **다시 `toPlaintext` 에 넣지 않는다**
  * (`withInvisibleMarks` 의 ⚠️).
@@ -416,12 +428,57 @@ function distinguishFromPrevious(
   claim: ClaimedCommand | null,
   now: Date,
   budget: ReplyBudget,
+  /** 봇이 쓰는 공개 주소. 넘기면 **공유 링크 한 줄** 답장을 알아본다(아래 ★). 오류 답장은 넘기지 않는다. */
+  siteOrigin?: string,
 ): string {
   const plain = toPlaintext(reply, budget);
   if (claim === null || !claim.previousReplyKnown) {
+    /*
+      ★ **공유 링크 한 줄이면 시각 기반 표지(2~30개)를 붙이지 않는다**(2026-12-28). 그 주소는
+        `?t=HHmmss` 가 초마다 바뀌어 표지 없이도 대개 직전과 다르다. 표지가 카드를 막는다는 증거는
+        없지만(12:23 실패 답장은 표지 0개였다) 카드가 안 뜬 15:16 `!검마` 답장에 표지 2개가 붙어 있었고,
+        그 의심을 값싸게 지운다(`preview-bot.ts` 머리말 3).
+      ⚠️ 대가: **같은 초**에 같은 주소가 두 번 나가면(같은 사람이 같은 초에 `!숙제` 두 번, 같은 초에
+         `/s/clap` 을 받은 두 사람) 바이트까지 같아 뒤 답장이 중복 필터에 삼켜질 수 있다. 삼켜지는 것은
+         방금 올라간 것과 같은 카드라 수용한다(이 함수 머리말의 충돌 목록).
+      ⚠️ 직전을 **알 때**는 아래 `differentiate` 그대로다 — 직전과 똑같으면 표지 1개.
+    */
+    if (siteOrigin !== undefined && sharePreviewTargets(plain, siteOrigin) !== null) {
+      return plain;
+    }
     return withInvisibleMarks(plain, marksWhenPreviousUnknown(now), budget);
   }
   return differentiate(plain, claim.previousReplyDigest, replyDigest, budget);
+}
+
+/**
+ * 답장이 **우리 공유 링크 한 줄**이면 응답이 나간 뒤 그 미리보기를 데운다(2026-12-28 —
+ * `features/share/server/preview-bot.ts` 머리말 2).
+ *
+ * ★ 카카오는 답장이 방에 찍힌 뒤에야 주소를 긁으러 온다. 그보다 먼저 착지 화면(미리보기 봇 UA, 정확한
+ *   주소)과 그림(고유 예열 주소 `card.png?warm=…`)을 열어 **함수 인스턴스와 모듈 캐시(폰트 · 아이콘)를
+ *   데운다.** 카카오의 그림 요청은 데워진 함수에서 **새로** 그려진다.
+ * ⚠️ **그림을 카카오가 쓸 주소(`card.png?t=X`)로 열지 않는다.** 그러면 답장 직후 DB 를 읽은 그림이
+ *    CDN(`s-maxage=300`)에 5분간 고정되어, 답장 뒤에 이어 도는 갱신(`refresh-on-command.ts`)을 카드가
+ *    놓친다 — 그 갱신이 크롤러보다 먼저 끝나면 그림에 들어간다는 약속을 지키려는 결정이다.
+ * ★ 덮는 명령: `!숙제` · `!검마`(주간 · 월간 토큰, 박수 포함) · `!일정`(일정 토큰, 박수 포함) ·
+ *   `!숙제 <닉>`(공용 박수 `/s/clap`). 전부 이 라우트의 최종 답장을 지나므로 여기 한 곳이면 된다.
+ * ★ **답장 지연 0** — 판별은 정규식 한 번이고, 요청은 `after()` 콜백 안에서 **응답 뒤에** 출발한다.
+ * ⚠️ 예열 실패는 조용히 삼킨다(로그 한 줄, `warmSharePreview`). 등록 실패도 답장을 막지 않는다.
+ * ⚠️ `after()` 수명은 `maxDuration`(60초)까지다 — 예열 한 건의 상한(10초)이 그 안쪽이다.
+ */
+function warmSharePreviewAfterReply(reply: string | null, siteOrigin: string): void {
+  if (reply === null) return;
+  const targets = sharePreviewTargets(reply, siteOrigin);
+  if (targets === null) return;
+  try {
+    after(() => warmSharePreview(targets));
+  } catch (error) {
+    console.warn(
+      "[api/bot/command#POST] 미리보기 예열 등록 실패:",
+      error instanceof Error ? error.message : error,
+    );
+  }
 }
 
 /**
@@ -506,6 +563,7 @@ export async function POST(request: Request): Promise<Response> {
       서명을 통과한 요청에만 오류 답장을 준다. 위쪽 400 · 401 에는 내용을 바꾸지 않는다.
     */
     const progress: CommandProgress = { claim: null, abandoned: false };
+    const siteOrigin = publicOrigin(request, url);
     const handling = handleSignedCommand(
       {
         db,
@@ -514,7 +572,7 @@ export async function POST(request: Request): Promise<Response> {
         nonce: body.nonce,
         command,
         now,
-        siteOrigin: publicOrigin(request, url),
+        siteOrigin,
       },
       progress,
     );
@@ -575,6 +633,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const handled = settled.value;
+    warmSharePreviewAfterReply(handled.reply, siteOrigin);
     const logClosing = closeCommandLog(db, handled.logId, {
       result:
         handled.reply === null

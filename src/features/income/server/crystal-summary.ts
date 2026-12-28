@@ -196,6 +196,37 @@ const EMPTY_TALLY: CrystalCycleTally = {
 };
 
 /**
+ * 주간 칸 — `v_weekly_income` 한 행 → `CrystalIncomeSummary.weekly`.
+ *
+ * ★ **카드 조립(`buildCrystalIncomeSummary`)과 박수 카드(`bot-repo.ts` `fetchClapTally`)가 같은 이
+ *   함수를 쓴다**(2026-12-28). 박수는 이 한 칸만 필요해서 조회를 따로 하지만, 매핑까지 따로 두면
+ *   `!결정석` · 웹 카드와 박수가 다른 숫자를 말할 자리가 생긴다.
+ * ★ 행이 없으면(`null`) 빈 칸이다 — 카드의 `summary === null` 갈래와 같은 값이다.
+ */
+export function weeklyCycleTally(
+  summary: WeeklyIncomeSummaryLike | null,
+): CrystalCycleTally {
+  if (summary === null) return EMPTY_TALLY;
+  return {
+    clearCount: summary.weeklyClearCount,
+    incomeMeso: summary.weeklyCrystalIncomeMeso,
+    unknownPriceCount: summary.weeklyUnknownPriceCount,
+  };
+}
+
+/**
+ * 월간 칸 — 이번 **달**의 `v_monthly_crystal_income` → `CrystalIncomeSummary.monthly`.
+ * 주간 칸과 같은 이유로 카드 조립과 박수 카드가 함께 쓴다.
+ */
+export function monthlyCycleTally(month: MonthlyCrystalIncome): CrystalCycleTally {
+  return {
+    clearCount: month.clearCount,
+    incomeMeso: month.incomeMeso,
+    unknownPriceCount: month.unknownPriceCount,
+  };
+}
+
+/**
  * 카드 한 장을 조립한다.
  *
  * **`null` 을 돌려주는 경우**: 이번 주 집계도 없고(`summary === null`) 계획 최대치도
@@ -293,17 +324,10 @@ export function buildCrystalIncomeSummary(
       crystalIncomeMeso: 0,
       dropIncomeMeso: 0,
       totalIncomeMeso: 0,
-      weekly: EMPTY_TALLY,
+      weekly: weeklyCycleTally(null),
       weeklyLimitClearCount: 0,
       monthKey: month?.monthKey ?? null,
-      monthly:
-        month === undefined
-          ? EMPTY_TALLY
-          : {
-              clearCount: month.clearCount,
-              incomeMeso: month.incomeMeso,
-              unknownPriceCount: month.unknownPriceCount,
-            },
+      monthly: month === undefined ? EMPTY_TALLY : monthlyCycleTally(month),
       dropCount: 0,
       unsoldDropCount: 0,
       weeklyOverLimitCount: 0,
@@ -336,11 +360,7 @@ export function buildCrystalIncomeSummary(
     crystalIncomeMeso: summary.crystalIncomeMeso,
     dropIncomeMeso: summary.dropIncomeMeso,
     totalIncomeMeso: summary.totalIncomeMeso,
-    weekly: {
-      clearCount: summary.weeklyClearCount,
-      incomeMeso: weeklyMeso,
-      unknownPriceCount: summary.weeklyUnknownPriceCount,
-    },
+    weekly: weeklyCycleTally(summary),
     /*
       ★ 12칸 분자 = 라벨 건수 − **같은 모집단**의 시즌 건수. 추적 캐릭터로 좁히지 않는다
         (`CrystalIncomeSummary.weeklyLimitClearCount` 머리말 — 좁혔다가 되돌렸다, 2026-12-18).
@@ -362,11 +382,7 @@ export function buildCrystalIncomeSummary(
             incomeMeso: monthlyMeso,
             unknownPriceCount: summary.monthlyUnknownPriceCount,
           }
-        : {
-            clearCount: month.clearCount,
-            incomeMeso: month.incomeMeso,
-            unknownPriceCount: month.unknownPriceCount,
-          },
+        : monthlyCycleTally(month),
     dropCount: summary.dropCount,
     unsoldDropCount: summary.unsoldDropCount,
     weeklyOverLimitCount: summary.weeklyOverLimitCount,

@@ -23,8 +23,10 @@ import "server-only";
  *   모아야 빠뜨리지 않는다(`clapCardSubsetText`). 착지 화면도 같은 값을 읽어 두 화면이 같은 말을
  *   한다.
  * ★ 금액 표기는 `!결정석` 과 **같은 함수**다(`formatMesoCompact`, 모르면 `미확인`). 숫자는
- *   `fetchCrystalSummary` 가 웹 수익 카드와 같은 조립기로 낸다 — 세 화면이 다른 숫자를 말할 수
- *   없다.
+ *   `fetchClapTally`(`bot-repo.ts`)가 `!결정석` · 웹 수익 카드와 같은 조회 · 같은 행→칸 매핑으로
+ *   낸다(2026-12-28 에 전체 요약 대신 그 한 칸만 읽게 됐다). ⚠️ **한 갈래만 예외**다 — 계획 0개 ·
+ *   이번 주 수익 행 없음 · 이번 달 월간 클리어 있음이면 박수는 `월간 N건` 을 말하고 `!결정석` 은 빈
+ *   상태를 말한다(`fetchClapTally` 머리말).
  * ⚠️ **공개 카드(`public`)는 데이터가 없다.** 문구는 상수이고 쿼리로 받지 않는다(`buildClapUrl`
  *    머리말) — 받으면 누구나 우리 도메인으로 아무 말이나 적힌 카드를 만든다.
  * ⚠️ **넥슨 출처 표기는 그림에 없다** — `!숙제` · `!일정` 카드와 같은 예외다(발주자 2026-12-28
@@ -32,7 +34,7 @@ import "server-only";
  */
 
 import type { HomeworkShareScope } from "@/features/share/server/share-token";
-import type { CrystalIncomeSummary } from "@/features/income/types";
+import type { CrystalCycleTally } from "@/features/income/types";
 import { formatMesoCompact } from "@/lib/utils";
 
 import type { ScheduleCardView } from "./schedule-card-view";
@@ -76,18 +78,21 @@ function tallyLine(
 /**
  * `!숙제` · `!검마` 토큰의 박수 카드.
  *
- * @param summary `fetchCrystalSummary(userId, now)` — 실패했거나 기록이 없으면 `null` 을 넘긴다.
- *                그때는 요약 줄 없이 박수만 그린다(숫자를 지어내지 않는다).
+ * @param tally `scope` 주기의 한 칸 — `fetchClapTally(userId, scope, now)`(`bot-repo.ts`). 주간이면
+ *              이번 주, 월간이면 이번 달이다. 조회가 실패했으면 `null` 을 넘긴다 — 그때는 요약 줄
+ *              없이 박수만 그린다(숫자를 지어내지 않는다).
+ *              ★ 전체 요약(`CrystalIncomeSummary`)을 받던 것을 2026-12-28 에 한 칸으로 좁혔다 —
+ *                박수는 그 칸만 읽고, 전체를 받으면 부르는 쪽이 무거운 조회 다섯 개를 돌려야 했다.
  */
 export function homeworkClapView(
   scope: HomeworkShareScope,
-  summary: CrystalIncomeSummary | null,
+  tally: CrystalCycleTally | null,
 ): ClapCardView {
   if (scope === "monthly") {
     return {
       kind: "monthly",
       title: "이번 달 검마 끝!",
-      summary: summary === null ? null : tallyLine("월간", summary.monthly),
+      summary: tally === null ? null : tallyLine("월간", tally),
       ogTitle: "검마 끝",
       description: "남은 월간 보스 없음",
     };
@@ -95,7 +100,7 @@ export function homeworkClapView(
   return {
     kind: "weekly",
     title: "이번 주 숙제 끝!",
-    summary: summary === null ? null : tallyLine("주간", summary.weekly),
+    summary: tally === null ? null : tallyLine("주간", tally),
     ogTitle: "숙제 끝",
     description: "남은 주간 보스 없음",
   };

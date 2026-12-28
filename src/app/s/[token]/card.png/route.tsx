@@ -1,7 +1,7 @@
 import { ImageResponse } from "next/og";
 
 import {
-  fetchCrystalSummary,
+  fetchClapTally,
   fetchMyRuns,
   fetchRemainingBosses,
   type MyRun,
@@ -807,12 +807,16 @@ export async function GET(
     ★ **남은 보스가 0 이면 박수 카드다**(2026-12-28). 봇은 `!숙제`(주간)와 `!검마`(월간)가 0 일 때
       이 주소를 보낸다(`commands.ts` `handleRemaining`). 판정은 **지금** 한다 — 봇이 0 이라고 본
       뒤에 계획이 붙었으면 아래 목록 그림이 나간다.
-    ★ 요약 줄의 숫자는 `!결정석` 과 같은 조립기(`fetchCrystalSummary` — 세션 없이 관리자 DB 로
-      읽는다)에서 온다. 실패하면 요약 없이 박수만 그린다 — 수익 조회가 죽었다고 "끝났다"는 사실을
-      못 그릴 이유는 없고, 숫자를 지어내지도 않는다.
+    ★ 요약 줄의 숫자는 `!결정석` 과 같은 조회 · 같은 매핑에서 온다(`fetchClapTally` — 세션 없이
+      관리자 DB 로 읽는다). ⚠️ 그 한 갈래만 예외(계획 0개 · 이번 주 수익 행 없음 · 이번 달 월간 클리어
+      있음 — `fetchClapTally` 머리말). 실패하면 요약 없이 박수만 그린다 — 수익 조회가 죽었다고
+      "끝났다"는 사실을 못 그릴 이유는 없고, 숫자를 지어내지도 않는다.
+    ★ **전체 요약(`fetchCrystalSummary`)을 부르지 않는다**(2026-12-28). 박수는 그 한 칸만 쓰는데 전체
+      요약은 데워진 상태에서도 1.4~2.4초였고, 그 시간이 카톡 미리보기의 그림을 늦췄다(`fetchClapTally`
+      머리말).
   */
   if (remaining.items.length === 0) {
-    const summary = await fetchCrystalSummary(claim.userId, now).catch(
+    const tally = await fetchClapTally(claim.userId, claim.scope, now).catch(
       (error: unknown) => {
         console.error(
           "[s/card.png#GET] 박수 카드 수익 조회 실패:",
@@ -822,7 +826,7 @@ export async function GET(
       },
     );
     return clapCardResponse(
-      homeworkClapView(claim.scope, summary),
+      homeworkClapView(claim.scope, tally),
       origin,
       CARD_CACHE_CONTROL,
     );
